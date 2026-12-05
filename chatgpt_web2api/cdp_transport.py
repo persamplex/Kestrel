@@ -46,9 +46,31 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 
 logger = logging.getLogger(__name__)
+
+
+def wire_label(method, params):
+    if method == "Input.dispatchMouseEvent":
+        kind = (params or {}).get("type")
+        return kind if kind in ("mousePressed", "mouseReleased", "mouseMoved") else None
+    return {"Input.insertText": "insertText", "Runtime.evaluate": "evaluate",
+            "Input.dispatchKeyEvent": "keyEvent"}.get(method)
+
+
+def wire_durations(start, sent, resolved, end):
+    """Partition elapsed time; a response may arrive before ws.send returns."""
+    if not start <= min(sent, resolved) <= max(sent, resolved) <= end:
+        return None
+    return {
+        "total_ms": (end-start)/1e6,
+        "send_ms": (sent-start)/1e6,
+        "response_ms": max(0,resolved-sent)/1e6,
+        "resume_ms": (end-max(sent,resolved))/1e6,
+        "overlap_ms": max(0,sent-resolved)/1e6,
+    }
 
 
 class CDPTransport:
@@ -156,21 +178,25 @@ class CDPTransport:
         back into the driver for the one-shot reconnect-and-retry.
         """
         d = self._driver
-        from .kestrel import count_cdp
+        from .kestrel import count_cdp, record_wire_timing, active_trace
         count_cdp(method)
         d._msg_id += 1
         mid = d._msg_id
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         d._pending[mid] = fut
         timed=method=="Runtime.evaluate" and isinstance(params,dict) and str(params.get("expression","")).startswith("/*w2a-v10-timing*/")
-        stats={"start":time.monotonic_ns()} if timed else None
-        if timed:self._timed[mid]=stats
+        label = wire_label(method, params) if os.getenv("KESTREL_CDP_TIMING", "0") == "1" and active_trace.get() is not None else None
+        measured = timed or label is not None
+        stats={"start":time.monotonic_ns()} if measured else None
+        if measured:self._timed[mid]=stats
         try:
             await d._ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
-            if timed:stats["sent"]=time.monotonic_ns()
+            if measured:stats["sent"]=time.monotonic_ns()
         except BaseException as e:
             self._timed.pop(mid,None)
             d._pending.pop(mid, None)
+            if not fut.done():
+                fut.cancel()
             if not isinstance(e,Exception):raise
             if _retry and self._should_reconnect(e):
                 logger.warning("CDP send failed (%s); reconnecting and retrying once", e)
@@ -179,6 +205,10 @@ class CDPTransport:
             raise
         try:
             result=await asyncio.wait_for(fut, timeout)
+            if label is not None and "resolved" in stats:
+                durations = wire_durations(stats["start"], stats["sent"], stats["resolved"], time.monotonic_ns())
+                if durations is not None:
+                    record_wire_timing(label, durations)
             if timed and "resolved" in stats:
                 end=time.monotonic_ns()
                 logger.info("V10 CDP timing %s",json.dumps({

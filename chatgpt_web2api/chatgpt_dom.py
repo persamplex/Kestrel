@@ -598,10 +598,12 @@ class ChatGPTDom:
                 return
             logger.info("V9 native submit unsupported; using existing UI path")
         for event, buttons in (("mousePressed", 1), ("mouseReleased", 0)):
+            mark("send_" + event + "_start")
             result = await d._cdp("Input.dispatchMouseEvent", {
                 "type": event, "x": state["x"], "y": state["y"],
                 "button": "left", "buttons": buttons, "clickCount": 1,
             }, _retry=False)
+            mark("send_" + event + "_end")
             if "error" in result:
                 raise SendReadinessError(f"Chrome rejected send click ({event})")
         logger.info("Send click dispatched (revision 8)")

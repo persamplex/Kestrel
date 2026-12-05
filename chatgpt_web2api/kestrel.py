@@ -32,6 +32,21 @@ def count_cdp(method=None):
             trace["methods"][method] += 1
 
 
+def record_wire_timing(label, timing):
+    trace = active_trace.get()
+    if trace is None or trace.get("closed"):
+        return
+    # Bounded fixed labels; never record commands, text, URLs or coordinates.
+    if label not in ("mousePressed", "mouseReleased", "mouseMoved", "insertText", "evaluate", "keyEvent"):
+        return
+    buckets = trace.setdefault("wire", {})
+    bucket = buckets.setdefault(label, {"n": 0, "total_ms": 0.0, "send_ms": 0.0,
+                                        "response_ms": 0.0, "resume_ms": 0.0, "overlap_ms": 0.0})
+    bucket["n"] += 1
+    for key in ("total_ms", "send_ms", "response_ms", "resume_ms", "overlap_ms"):
+        bucket[key] += timing[key]
+
+
 class QueueDeadline(Exception):
     pass
 
@@ -110,6 +125,8 @@ class Runtime:
                 "composer_verify_ms":("insert_end","verify_end"),
                 "send_button_ready_ms":("click_start","send_button_ready"),
                 "send_dispatch_ms":("send_button_ready","submitted"),
+                "send_press_ms":("send_mousePressed_start","send_mousePressed_end"),
+                "send_release_ms":("send_mouseReleased_start","send_mouseReleased_end"),
                 "capture_scope_wait_ms":("submitted","capture_wait_end"),
                 "ack_ms":("submitted","acknowledged"),
                 "ttft_ms":("received","first_content"),
@@ -122,6 +139,9 @@ class Runtime:
             }
             sample = {k:round((stamps[b]-stamps[a])*1000,3) for k,(a,b) in pairs.items() if a in stamps and b in stamps}
             sample.update(cdp_calls=trace["cdp_calls"], status=status, cdp_methods=dict(trace["methods"]))
+            if trace.get("wire"):
+                sample["cdp_wire"] = {label:{key:round(value,3) for key,value in bucket.items()}
+                                      for label,bucket in trace["wire"].items()}
             self.samples.append(sample)
             self.status[status] += 1
             self.inflight -= 1
@@ -138,7 +158,7 @@ class Runtime:
             return error
         successful = [s for s in self.samples if s["status"] == "200"]
         summary = {}
-        for k in ("total_ms","queue_ms","mutation_lock_ms","recovery_ms","navigation_ms","validation_ms","submit_ms","ack_ms","ttft_ms","generation_observed_ms","completion_observed_ms","finalization_ms","observer_wait_ms","observer_total_ms","post_ack_ms","send_baseline_ms","listener_health_ms","fallback_anchor_ms","composer_total_ms","composer_focus_ms","composer_insert_ms","composer_verify_ms","send_button_ready_ms","send_dispatch_ms","capture_scope_wait_ms","cdp_calls"):
+        for k in ("total_ms","queue_ms","mutation_lock_ms","recovery_ms","navigation_ms","validation_ms","submit_ms","ack_ms","ttft_ms","generation_observed_ms","completion_observed_ms","finalization_ms","observer_wait_ms","observer_total_ms","post_ack_ms","send_baseline_ms","listener_health_ms","fallback_anchor_ms","composer_total_ms","composer_focus_ms","composer_insert_ms","composer_verify_ms","send_button_ready_ms","send_dispatch_ms","send_press_ms","send_release_ms","capture_scope_wait_ms","cdp_calls"):
             values = sorted(s[k] for s in successful if k in s)
             if values:
                 summary[k] = {"n":len(values),"p50":values[math.ceil(.5*len(values))-1],"p95":values[math.ceil(.95*len(values))-1]}
