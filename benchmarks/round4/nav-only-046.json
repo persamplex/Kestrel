@@ -1,0 +1,101 @@
+{
+  "samples": [
+    {
+      "engine": "V10",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 5.469,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 5.471,
+      "pair": 1,
+      "resources": {
+        "cpu_seconds": 10.258322,
+        "cpu_average_cores": 1.875,
+        "throttled_seconds": 0.391986,
+        "memory_before_mib": 661.93,
+        "memory_after_mib": 790.64
+      }
+    },
+    {
+      "engine": "Kestrel",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 7.302,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 7.302,
+      "pair": 1,
+      "resources": {
+        "cpu_seconds": 12.312234,
+        "cpu_average_cores": 1.6861,
+        "throttled_seconds": 0.929323,
+        "memory_before_mib": 518.84,
+        "memory_after_mib": 668.71
+      }
+    },
+    {
+      "engine": "Kestrel",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 7.777,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 7.778,
+      "pair": 2,
+      "resources": {
+        "cpu_seconds": 12.436661,
+        "cpu_average_cores": 1.599,
+        "throttled_seconds": 0.986075,
+        "memory_before_mib": 668.71,
+        "memory_after_mib": 780.93
+      }
+    },
+    {
+      "engine": "V10",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 5.004,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 5.004,
+      "pair": 2,
+      "resources": {
+        "cpu_seconds": 7.151739,
+        "cpu_average_cores": 1.4292,
+        "throttled_seconds": 0,
+        "memory_before_mib": 794.42,
+        "memory_after_mib": 823.8
+      }
+    }
+  ],
+  "summary": {
+    "V10": {
+      "n": 2,
+      "successful": 2,
+      "failed": 0,
+      "p50_seconds": 5.237,
+      "p95_seconds": 5.471
+    },
+    "Kestrel": {
+      "n": 2,
+      "successful": 2,
+      "failed": 0,
+      "p50_seconds": 7.54,
+      "p95_seconds": 7.778
+    }
+  },
+  "paired": {
+    "pairs_seen": 2,
+    "valid_pairs": 2,
+    "kestrel_wins": 0,
+    "v10_wins": 2,
+    "ties": 0,
+    "median_delta_seconds": 2.303,
+    "deltas_seconds": [
+      1.831,
+      2.774
+    ]
+  },
+  "resource_note": "cgroup totals including background tasks; memory is endpoint snapshots, not peak"
+}

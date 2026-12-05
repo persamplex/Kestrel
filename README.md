@@ -48,3 +48,7 @@ Raw reports: `benchmark-live-existing.json`, `benchmark-round-current.json`, `be
 ## Round 3: paired resource profiling
 
 Six paired PONG trials, twelve correct responses. The latest evidence is in [the Round 3 report](docs/round3-report.md). Kestrel remains behind V10; matching CPU limits temporarily reduced observed throttling. Production limits were restored. The new `profiled_benchmark.py` records cgroup CPU and memory snapshots and failure-aware paired statistics. Full suite: 58 passed, one skipped.
+
+## Round 4: warm scheduling experiments
+
+Two experimental versions were built, deployed and measured in six paired PONG trials (12/12 correct responses). Neither improved observed end-to-end latency over 0.4.4, so the baseline was restored. The source branches, raw measurements and rejected hypotheses are documented in the [Round 4 report](docs/round4-report.md). The main runtime remains 0.4.4.
