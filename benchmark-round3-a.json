@@ -1,0 +1,60 @@
+{
+  "samples": [
+    {
+      "engine": "V10",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 5.806,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 5.808,
+      "pair": 1
+    },
+    {
+      "engine": "Kestrel",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 7.184,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 7.185,
+      "pair": 1
+    },
+    {
+      "engine": "Kestrel",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 8.741,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 8.741,
+      "pair": 2
+    },
+    {
+      "engine": "V10",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 6.518,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 6.518,
+      "pair": 2
+    }
+  ],
+  "summary": {
+    "V10": {
+      "n": 2,
+      "successful": 2,
+      "failed": 0,
+      "p50_seconds": 6.163,
+      "p95_seconds": 6.518
+    },
+    "Kestrel": {
+      "n": 2,
+      "successful": 2,
+      "failed": 0,
+      "p50_seconds": 7.963,
+      "p95_seconds": 8.741
+    }
+  }
+}

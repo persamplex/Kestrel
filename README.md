@@ -44,3 +44,7 @@ Raw reports: `benchmark-live-existing.json`, `benchmark-round-current.json`, `be
 3. Compare equivalent configurations and repeat trials.
 4. Keep credentials, cookies, and runtime profiles off GitHub.
 5. Release changes only with reproducible tests and disclose failed attempts.
+
+## Round 3: paired resource profiling
+
+Six paired PONG trials, twelve correct responses. The latest evidence is in [the Round 3 report](docs/round3-report.md). Kestrel remains behind V10; matching CPU limits temporarily reduced observed throttling. Production limits were restored. The new `profiled_benchmark.py` records cgroup CPU and memory snapshots and failure-aware paired statistics. Full suite: 58 passed, one skipped.
