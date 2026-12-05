@@ -1780,6 +1780,9 @@ class CDPDriver:
             captured_uuid = None
             if capture_scope is not None:
                 captured_uuid = await self._identity_listener.wait_for_captured_uuid(timeout=5.0)
+                if captured_uuid:
+                    from .kestrel import mark_observed
+                    mark_observed("identity_matched", getattr(capture_scope, "matched_at", None))
 
             mark("capture_wait_end")
             # P0 send acknowledgment (ChatGPT review, conv 6a52f0f3):

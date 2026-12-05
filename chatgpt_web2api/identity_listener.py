@@ -34,6 +34,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 import unicodedata
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -98,6 +99,7 @@ class CaptureScope:
         self.observed_status: int | None = None
         self.reformatted_uuid: str | None = None
         self.capture_reason = "no_send_post"
+        self.matched_at: float | None = None
 
     def _arm(self) -> None:
         """Resolve the wait future when a result lands or the scope closes."""
@@ -120,6 +122,8 @@ class CaptureScope:
     def _resolve(self, result: CaptureResult) -> None:
         """Called by the listener when a matching POST is observed."""
         if self._future is not None and not self._future.done():
+            if result.uuid and result.reason == "matched" and not self._closed:
+                self.matched_at = time.monotonic()
             self._future.set_result(result)
 
 

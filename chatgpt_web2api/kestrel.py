@@ -24,6 +24,14 @@ def mark(name, replace=False):
             trace["marks"].setdefault(name, time.monotonic())
 
 
+def mark_observed(name, observed_at):
+    trace = active_trace.get()
+    if trace is None or trace.get("closed"):
+        return
+    if isinstance(observed_at, (int, float)) and trace["marks"]["received"] <= observed_at <= time.monotonic():
+        trace["marks"].setdefault(name, observed_at)
+
+
 def count_cdp(method=None):
     trace = active_trace.get()
     if trace is not None and not trace.get("closed"):
@@ -128,6 +136,9 @@ class Runtime:
                 "send_press_ms":("send_mousePressed_start","send_mousePressed_end"),
                 "send_release_ms":("send_mouseReleased_start","send_mouseReleased_end"),
                 "capture_scope_wait_ms":("submitted","capture_wait_end"),
+                "button_to_identity_ms":("send_button_ready","identity_matched"),
+                "identity_to_dispatch_end_ms":("identity_matched","submitted"),
+                "identity_to_first_content_ms":("identity_matched","first_content"),
                 "ack_ms":("submitted","acknowledged"),
                 "ttft_ms":("received","first_content"),
                 "generation_observed_ms":("first_content","last_content"),
@@ -158,7 +169,7 @@ class Runtime:
             return error
         successful = [s for s in self.samples if s["status"] == "200"]
         summary = {}
-        for k in ("total_ms","queue_ms","mutation_lock_ms","recovery_ms","navigation_ms","validation_ms","submit_ms","ack_ms","ttft_ms","generation_observed_ms","completion_observed_ms","finalization_ms","observer_wait_ms","observer_total_ms","post_ack_ms","send_baseline_ms","listener_health_ms","fallback_anchor_ms","composer_total_ms","composer_focus_ms","composer_insert_ms","composer_verify_ms","send_button_ready_ms","send_dispatch_ms","send_press_ms","send_release_ms","capture_scope_wait_ms","cdp_calls"):
+        for k in ("total_ms","queue_ms","mutation_lock_ms","recovery_ms","navigation_ms","validation_ms","submit_ms","ack_ms","ttft_ms","generation_observed_ms","completion_observed_ms","finalization_ms","observer_wait_ms","observer_total_ms","post_ack_ms","send_baseline_ms","listener_health_ms","fallback_anchor_ms","composer_total_ms","composer_focus_ms","composer_insert_ms","composer_verify_ms","send_button_ready_ms","send_dispatch_ms","send_press_ms","send_release_ms","capture_scope_wait_ms","button_to_identity_ms","identity_to_first_content_ms","cdp_calls"):
             values = sorted(s[k] for s in successful if k in s)
             if values:
                 summary[k] = {"n":len(values),"p50":values[math.ceil(.5*len(values))-1],"p95":values[math.ceil(.95*len(values))-1]}
