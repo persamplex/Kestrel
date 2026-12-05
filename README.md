@@ -2,20 +2,21 @@
 
 **Kestrel is an independent performance-focused evolution of web2api, built to compete with and eventually outperform Sam's V10.**
 
-The goal is to build a better version than Sam's V10 while preserving the original engine, valid answers, and compatibility. This is a measurable engineering challenge, not a claim that Kestrel is already faster.
+## Live results (2026-12-05)
 
-## Live baseline (2026-12-05)
-
-| Run | V10 | Kestrel 0.4.0 | HTTP |
+| Run | V10 | Kestrel | HTTP |
 | --- | ---: | ---: | --- |
-| Original | 6.227 s | 10.397 s | Both 200 |
-| Follow-up | 6.828 s | 12.217 s | Both 200 |
+| Original (0.4.0) | 6.227 s | 10.397 s | Both 200 |
+| Follow-up (0.4.0) | 6.828 s | 12.217 s | Both 200 |
+| Warm deployment (0.4.4) | 5.874 s | 8.290 s | Both 200 |
 
 Prompt: `Explain what a Docker container is in one short sentence.`
 
-Current leader: V10. The follow-up validates nonempty responses and a stop finish reason, not semantic equivalence. There are only two observations per engine. No claim of statistically significant speedup is made. Raw reports: `benchmark-live-existing.json`, `benchmark-round-current.json`.
+Kestrel 0.4.4 completed the request in 32.1% less time than the immediately preceding Kestrel 0.4.0 observation. V10 remains faster by 2.416 s in the latest pair. These are individual observations, not a statistically established speedup. The paired harness checks nonempty content and stop finish reason, not semantic equivalence unless an expected exact output is specified.
 
-A configuration audit found V10 runs with warm preparation enabled and 3 CPU cores / 2 GiB RAM; Kestrel 0.4.0 had warm preparation disabled and 2 CPU cores / 1.5 GiB RAM. Its follow-up navigation took 3.571 s and validation took 2.997 s, versus V10's 0.027 s and 0.949 s. Future comparisons must report those confounders. No guards should be removed to improve speed.
+## Configuration and deployment
+
+V10 had warm preparation enabled and 3 CPU cores / 2 GiB RAM. Kestrel 0.4.0 had warm preparation disabled and 2 CPU cores / 1.5 GiB RAM. Kestrel 0.4.4 retains the smaller resource limits, with the existing warm preparation enabled. Observed Kestrel navigation: 3.571 s -> 0.006 s; validation: 2.997 s -> 0.862 s; submission: 1.975 s -> 1.224 s. The latest CDP call count was 34 versus 80. The comparison combines version and configuration changes, so causal attribution requires further controlled trials. The initial upgrade failed due to the Chromium profile hostname lock; rollback restored service, and a second deployment preserving the original hostname succeeded without deleting the profile lock or session data. The old container is retained for rollback.
 
 ## Source and build
 
@@ -26,13 +27,15 @@ docker build -t kestrel:0.4.4 .
 python -m unittest discover -s tests -v
 ```
 
-The original test suite was independently rerun inside the existing 0.4.4 image in a network-isolated container: 50 passed, 1 skipped. Two new benchmark-statistics tests passed on the host. This is not a live 0.4.4 speed measurement.
+The full GitHub source snapshot was tested inside the existing 0.4.4 image in a network-isolated container: 53 passed, 1 skipped, 0 failed (54 total).
 
 ## Paired benchmarking
 
 Set `BENCH_KEY_A` and `BENCH_KEY_B` in the local environment, then run `paired_benchmark.py --a URL_A --b URL_B --model MODEL --prompt 'PROMPT' --pairs 10 --output report.json`.
 
-The benchmark alternates the order, reports success/failure counts and p50/p95 only for valid responses, and does not store keys or response content. Use `--expect PONG` for a deterministic output check. It measures full HTTP response latency, not internal model inference.
+The benchmark alternates order, reports success/failure counts and p50/p95 only for valid responses, and does not store keys or response content. Use `--expect PONG` for a deterministic output check. It measures full HTTP response latency, not internal model inference.
+
+Raw reports: `benchmark-live-existing.json`, `benchmark-round-current.json`, `benchmark-round-warm-044.json`.
 
 ## Engineering principles
 
