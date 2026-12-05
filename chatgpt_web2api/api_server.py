@@ -185,7 +185,13 @@ class APIServer:
         # A warm token authorizes navigation reuse ONLY. If an API request
         # arrived during preparation, don't hold the queue for redundant
         # model/privacy menu checks: the actual request always checks both.
-        if self._request_count==request_number:
+        if os.getenv("KESTREL_WARM_NAV_ONLY", "0") == "1":
+            # A speculative job prepares an empty view only. It must not
+            # change model or personalization preferences without a request.
+            # The normal request path still selects and verifies both
+            # settings before every send, including reuse of a warm token.
+            logger.info("Warm navigation only; foreground will verify model/privacy")
+        elif self._request_count==request_number:
             controls=UI(self._driver)
             await controls.set_effort(effort)
             await controls.unpersonalized()
