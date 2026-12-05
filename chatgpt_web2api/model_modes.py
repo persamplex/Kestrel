@@ -1,5 +1,6 @@
 """Public UI model selection and strict per-chat privacy verification."""
 import json
+import os
 import re
 from .dom_wait import wait_dom
 
@@ -35,6 +36,16 @@ class UI:
     async def wait(self,expr):
         if not await wait_dom(self.d,"()=>Boolean("+expr+")",5):
             raise ModeUnavailable("Requested UI control unavailable")
+    async def read_ready(self, target, read):
+        """Read a live control once if hydrated; retain the bounded wait otherwise."""
+        result = await self.js(read)
+        if result is None:
+            await self.wait(target)
+            result = await self.js(read)
+        if result is None:
+            raise ModeUnavailable("Requested UI control unavailable")
+        return result
+
     async def inspect_control(self, expr):
         # One read for existence, expansion and hit-test. Hydration uses the
         # original bounded readiness wait, and an unavailable target fails closed.
@@ -77,8 +88,14 @@ class UI:
         try:
             await self.open_menu(self.PICKER)
             family=self.radio("GPT-6.2")
-            await self.wait(family)
-            checked=await self.js("(()=>{const e="+family+";return {selected:e?.getAttribute('aria-checked')==='true',label:document.querySelector('[role=menuitem][aria-label=\"Select model\"]')?.innerText.trim()||''};})()")
+            read="(()=>{const e="+family+";if(!e)return null;return {selected:e.getAttribute('aria-checked')==='true',label:document.querySelector('[role=menuitem][aria-label=\"Select model\"]')?.innerText.trim()||''};})()"
+            if os.getenv("KESTREL_FUSED_VERIFICATION", "0") == "1":
+                checked=await self.read_ready(family,read)
+            else:
+                await self.wait(family)
+                checked=await self.js(read)
+            if not isinstance(checked,dict):
+                raise ModeUnavailable("Model family unavailable")
             if checked.get("selected") is True and checked.get("label","").lower()==effort:
                 return
             if checked.get("selected") is not True:
@@ -115,11 +132,20 @@ class UI:
         try:
             await self.open_menu(self.PRIVACY)
             target=self.radio("Unpersonalized")
-            await self.wait(target)
-            if not await self.js("("+target+").getAttribute('aria-checked')==='true'"):
-                await self.click(target)
-                await self.open_menu(self.PRIVACY)
-            await self.wait("("+target+")?.getAttribute('aria-checked')==='true'")
+            predicate="("+target+")?.getAttribute('aria-checked')==='true'"
+            if os.getenv("KESTREL_FUSED_VERIFICATION", "0") == "1":
+                read="(()=>{const e="+target+";return e?e.getAttribute('aria-checked')==='true':null})()"
+                checked=await self.read_ready(target,read)
+                if checked is not True:
+                    await self.click(target)
+                    await self.open_menu(self.PRIVACY)
+                    await self.wait(predicate)
+            else:
+                await self.wait(target)
+                if not await self.js("("+target+").getAttribute('aria-checked')==='true'"):
+                    await self.click(target)
+                    await self.open_menu(self.PRIVACY)
+                await self.wait(predicate)
         finally:
             await self.close_menu()
         if not await self.d.on_temporary_page():
