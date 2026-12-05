@@ -1747,17 +1747,21 @@ class CDPDriver:
         else:
             initial_count = await self._read_assistant_count_baseline()
 
+        mark("baseline_end")
         # A2 Step 2: identity-listener health check.
         capture_scope = None
         if self._identity_listener is not None:
             await self._identity_listener.reenable_if_stale()
 
+        mark("listener_end")
         # A2 Step 3+4: arm capture scope + build fallback anchor.
         # The fallback anchor captures pre-send state (backend node-ids/times
         # or wall-clock) for dual-anchor correlation if UUID capture fails.
         fallback_anchor = await self._capture_pre_send_fallback_anchor(text)
+        mark("anchor_end")
         try:
             submitted_text = await self.type_message(text)
+            mark("composer_end")
             if submitted_text is not None and submitted_text != text:
                 text = submitted_text
                 fallback_anchor = replace(fallback_anchor, sent_text=text)
@@ -1768,6 +1772,7 @@ class CDPDriver:
                     conversation_id=self._current_conv_id,
                     target_id=self._target_id,
                 )
+            mark("click_start")
             await self.click_send()
             mark("submitted")
 
@@ -1776,6 +1781,7 @@ class CDPDriver:
             if capture_scope is not None:
                 captured_uuid = await self._identity_listener.wait_for_captured_uuid(timeout=5.0)
 
+            mark("capture_wait_end")
             # P0 send acknowledgment (ChatGPT review, conv 6a52f0f3):
             # A dispatched click does not confirm that React accepted the
             # submission. Under load, the

@@ -175,6 +175,8 @@ class ChatGPTDom:
 
     async def type_message(self, text: str) -> str:
         """Populate the composer and return the text expected in its send POST."""
+        from .kestrel import mark
+        mark("composer_start")
         d = self._driver
         # Focus the composer. Try the ProseMirror textbox first, then the
         # legacy textarea fallback. Returns which one was focused (or
@@ -196,6 +198,7 @@ class ChatGPTDom:
 
             raise SendReadinessError("No composer found")
         focused_target = focus_result  # 'composer' or 'fallback'
+        mark("focus_end")
 
         if sys.platform == "win32":
             return await self._paste_message(text, focused_target)
@@ -215,6 +218,7 @@ class ChatGPTDom:
                 await self._insert_message(text, focused_target)
             else:
                 await self._select_and_insert(text, focused_target)
+        mark("insert_end")
         # Verify the composer holds EXACTLY the intended input (canonicalized),
         # not just "is non-empty". With ProseMirror contenteditable, a stale or
         # partially-cleared composer passes a non-empty check while corrupting
@@ -232,6 +236,7 @@ class ChatGPTDom:
             if d._breakers:
                 d._breakers.record_failure(BreakerKind.COMPOSER_SEND_READINESS)
             raise SendReadinessError("Composer text mismatch; stopped before sending.")
+        mark("verify_end")
         logger.info("Typed message (%d characters)", len(text))
 
         return text
@@ -551,19 +556,31 @@ class ChatGPTDom:
             "label": SEND_BUTTON_SELECTOR,
             "submit": selectors()["send"]["form_submit"],
         }
+        import os
+        from .kestrel import mark
+        from .dom_wait import wait_dom
         probe_started = time.monotonic()
-        deadline = time.monotonic() + SEND_BUTTON_POLL_MAX_WAIT_S
+        deadline = probe_started + SEND_BUTTON_POLL_MAX_WAIT_S
+        event_wait = os.getenv("KESTREL_SEND_READY_OBSERVER", "0") == "1"
+        # This observer is read-only. Its result NEVER authorizes a click.
+        # The next iteration always performs the original live hit test,
+        # including disabled, covered, wrong-form and stop-button guards.
+        predicate = "()=>JSON.parse(((__D)=>(" + probe + "))(" + json.dumps(locator_data) + ")).status==='ready'"
         while True:
             state = json.loads(await d._js_with_data_strict(probe, locator_data))
             if state["status"] == "ready":
                 break
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 if d._breakers:
                     d._breakers.record_failure(BreakerKind.COMPOSER_SEND_READINESS)
                 raise SendReadinessError(state["status"])
-            await asyncio.sleep(SEND_BUTTON_POLL_INTERVAL_S)
+            if event_wait:
+                await wait_dom(d, predicate, timeout=min(remaining, 1.0))
+            else:
+                await asyncio.sleep(min(remaining, SEND_BUTTON_POLL_INTERVAL_S))
+        mark("send_button_ready")
 
-        import os
         if os.getenv("W2A_TIMING_PROFILE","0") == "1":
             logger.info("V10 readiness probe %.3fms",(time.monotonic()-probe_started)*1000)
         if os.getenv("W2A_DOM_FUNCTION_SEND","0") == "1":
