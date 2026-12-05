@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=65", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chatgpt-web2api-kestrel"
+version = "0.4.4"
+description = "Kestrel performance-focused browser-to-API experiment"
+requires-python = ">=3.11"
+dependencies = ["aiohttp>=3.9", "websockets>=12", "playwright>=1.40"]
+
+[tool.setuptools.packages.find]
+include = ["chatgpt_web2api*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
