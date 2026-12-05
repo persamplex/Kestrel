@@ -56,3 +56,7 @@ Two experimental versions were built, deployed and measured in six paired PONG t
 ## Round 5: send-readiness and stage timing
 
 0.4.7 experimental branch: local readiness median 117.1 → 10.8 ms; live candidate median 7.659 s versus 0.4.4 baseline 8.282 s (two pairs per batch, not a causal speedup). V10 remains ahead. 63 tests passed, one skipped. See [Round 5 report](docs/round5-report.md) for all measurements and limitations.
+
+## Round 6: CDP wire profiling
+
+Experimental 0.4.8: 10/10 correct live responses, Kestrel wins 1 of 5 pairs, V10 wins 4. Medians 7.541 s vs 6.060 s. Final mouse release median 1.639 s; transport timing locates most measured delay before the browser response arrives. 68 tests passed, one skipped. This is diagnostic work rather than a proven speedup. See [Round 6 report](docs/round6-report.md).
