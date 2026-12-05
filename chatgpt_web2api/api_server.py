@@ -20,7 +20,7 @@ import time
 import uuid
 
 from aiohttp import web
-from .kestrel import Runtime, QueueDeadline, queue_slot, mark, active_trace
+from .kestrel import Runtime, QueueDeadline, queue_slot, mark, active_trace, bounded_int
 
 from .breakers import BreakerKind, BreakerRegistry, CircuitOpenError
 from .cdp_driver import (
@@ -76,6 +76,7 @@ class APIServer:
         from .warm_state import WarmState
         self._warm_state = WarmState()
         self._warm_enabled = os.getenv("W2A_WARM_SHADOW", "0") == "1"
+        self._warm_idle_seconds = bounded_int("KESTREL_WARM_IDLE_MS", 300, 0, 5000) / 1000
 
         from .recovery_manager import RecoveryManager
         self._recovery = RecoveryManager(driver)
@@ -135,8 +136,18 @@ class APIServer:
         # Warm only a blank private view, never generate/send a message.
         # Lock order matches the normal REST request path.
         try:
+            # Let immediately following foreground requests acquire the queue
+            # first. Speculative work must not queue behind a busy request.
+            # No browser mutation or cross-process lock occurs during grace.
+            if self._warm_idle_seconds:
+                await asyncio.sleep(self._warm_idle_seconds)
+            if (self._request_count != request_number
+                    or self._kestrel.inflight
+                    or self._request_queue.locked()):
+                logger.info("Warm shadow skipped: foreground work during idle grace")
+                return
             async with self._request_queue:
-                if self._request_count != request_number:
+                if self._request_count != request_number or self._kestrel.inflight:
                     logger.info("Warm shadow skipped: newer request")
                     return
                 async with MutationLock(self._cdp_port, None):
@@ -154,9 +165,21 @@ class APIServer:
         started = time.monotonic()
         # A terminal response may arrive slightly ahead of the UI's
         # transition to idle. Never navigate away from active generation.
-        if not await wait_dom(self._driver,
-            "()=>!document.querySelector('[data-testid=stop-button]')",5):
-            logger.info("Warm shadow skipped: generation still active")
+        # Cooperatively abandon the read-only preflight if a request arrives.
+        # Do not cancel navigation/input operations in progress: after the
+        # first mutation we keep the existing lock and guarded completion path.
+        deadline = time.monotonic() + 5.0
+        while self._request_count == request_number:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.info("Warm shadow skipped: generation still active")
+                return
+            if await wait_dom(self._driver,
+                "()=>!document.querySelector('[data-testid=stop-button]')",
+                min(0.35, remaining)):
+                break
+        if self._request_count != request_number:
+            logger.info("Warm shadow skipped: foreground work during read-only preflight")
             return
         # Only warm a signed-in, idle UI with an empty composer. Never
         # navigate a verification screen, active generation or unsent draft.
@@ -172,6 +195,9 @@ class APIServer:
                 await self._driver._js_strict("("+matching_draft_predicate(document,saved)+")()",timeout=3) is not True):
                 logger.info("Warm shadow skipped: UI not safe to prepare")
                 return
+        if self._request_count != request_number:
+            logger.info("Warm shadow skipped: foreground work before navigation")
+            return
         self._warm_state.invalidate()
         # On this profile the New chat UI opens a normal-chat draft.
         # Prefer direct ordinary navigation, off the request path, to avoid it.
@@ -188,7 +214,10 @@ class APIServer:
         if self._request_count==request_number:
             controls=UI(self._driver)
             await controls.set_effort(effort)
-            await controls.unpersonalized()
+            if self._request_count == request_number:
+                await controls.unpersonalized()
+            else:
+                logger.info("Warm navigation ready; queued request will verify model/privacy")
         else:
             logger.info("Warm navigation ready; queued request will verify model/privacy")
         await self._warm_state.record(self._driver,effort)

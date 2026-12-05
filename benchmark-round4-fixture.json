@@ -1,0 +1,38 @@
+[
+  {
+    "version": "0.4.4",
+    "fixture": "foreground arrival after 20ms, synthetic warm job 200ms",
+    "samples_ms": [
+      180.67,
+      180.669,
+      180.588,
+      180.661,
+      180.662,
+      180.771,
+      180.687,
+      180.821,
+      180.538,
+      180.815
+    ],
+    "median_ms": 180.669,
+    "max_ms": 180.821
+  },
+  {
+    "version": "0.4.5",
+    "fixture": "foreground arrival after 20ms, synthetic warm job 200ms",
+    "samples_ms": [
+      0.027,
+      0.013,
+      0.014,
+      0.048,
+      0.013,
+      0.011,
+      0.013,
+      0.01,
+      0.015,
+      0.015
+    ],
+    "median_ms": 0.013,
+    "max_ms": 0.048
+  }
+]
