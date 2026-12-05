@@ -1,0 +1,216 @@
+{
+  "samples": [
+    {
+      "engine": "V10",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 5.414,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 5.414,
+      "pair": 1,
+      "resources": {
+        "cpu_seconds": 9.679183,
+        "cpu_average_cores": 1.7878,
+        "throttled_seconds": 0.536293,
+        "memory_before_mib": 706.5,
+        "memory_after_mib": 814.47
+      },
+      "batch": 1
+    },
+    {
+      "engine": "Kestrel",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 5.983,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 5.984,
+      "pair": 1,
+      "resources": {
+        "cpu_seconds": 9.865192,
+        "cpu_average_cores": 1.6486,
+        "throttled_seconds": 0.998674,
+        "memory_before_mib": 729.73,
+        "memory_after_mib": 772.18
+      },
+      "batch": 1
+    },
+    {
+      "engine": "Kestrel",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 7.268,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 7.268,
+      "pair": 2,
+      "resources": {
+        "cpu_seconds": 12.300962,
+        "cpu_average_cores": 1.6925,
+        "throttled_seconds": 2.261811,
+        "memory_before_mib": 772.18,
+        "memory_after_mib": 793.43
+      },
+      "batch": 1
+    },
+    {
+      "engine": "V10",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 4.366,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 4.366,
+      "pair": 2,
+      "resources": {
+        "cpu_seconds": 6.368663,
+        "cpu_average_cores": 1.4587,
+        "throttled_seconds": 0,
+        "memory_before_mib": 820.5,
+        "memory_after_mib": 841.39
+      },
+      "batch": 1
+    },
+    {
+      "engine": "V10",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 4.695,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 4.696,
+      "pair": 1,
+      "resources": {
+        "cpu_seconds": 8.2646,
+        "cpu_average_cores": 1.7599,
+        "throttled_seconds": 0.425578,
+        "memory_before_mib": 838.04,
+        "memory_after_mib": 912.25
+      },
+      "batch": 2
+    },
+    {
+      "engine": "Kestrel",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 6.271,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 6.271,
+      "pair": 1,
+      "resources": {
+        "cpu_seconds": 10.352871,
+        "cpu_average_cores": 1.6509,
+        "throttled_seconds": 0.707154,
+        "memory_before_mib": 655.73,
+        "memory_after_mib": 746.35
+      },
+      "batch": 2
+    },
+    {
+      "engine": "Kestrel",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 6.652,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 6.652,
+      "pair": 2,
+      "resources": {
+        "cpu_seconds": 10.8684,
+        "cpu_average_cores": 1.6339,
+        "throttled_seconds": 0.780888,
+        "memory_before_mib": 745.77,
+        "memory_after_mib": 841.14
+      },
+      "batch": 2
+    },
+    {
+      "engine": "V10",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 4.833,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 4.833,
+      "pair": 2,
+      "resources": {
+        "cpu_seconds": 6.483776,
+        "cpu_average_cores": 1.3416,
+        "throttled_seconds": 0,
+        "memory_before_mib": 889.23,
+        "memory_after_mib": 917.17
+      },
+      "batch": 2
+    },
+    {
+      "engine": "V10",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 6.256,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 6.256,
+      "pair": 3,
+      "resources": {
+        "cpu_seconds": 9.783733,
+        "cpu_average_cores": 1.5639,
+        "throttled_seconds": 0,
+        "memory_before_mib": 916.95,
+        "memory_after_mib": 955.12
+      },
+      "batch": 2
+    },
+    {
+      "engine": "Kestrel",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 5.032,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 5.032,
+      "pair": 3,
+      "resources": {
+        "cpu_seconds": 7.018551,
+        "cpu_average_cores": 1.3948,
+        "throttled_seconds": 0.1196,
+        "memory_before_mib": 876.38,
+        "memory_after_mib": 973.3
+      },
+      "batch": 2
+    }
+  ],
+  "summary": {
+    "V10": {
+      "n": 5,
+      "successful": 5,
+      "failed": 0,
+      "p50_seconds": 4.833,
+      "p95_seconds": 6.256
+    },
+    "Kestrel": {
+      "n": 5,
+      "successful": 5,
+      "failed": 0,
+      "p50_seconds": 6.271,
+      "p95_seconds": 7.268
+    }
+  },
+  "paired": {
+    "pairs_seen": 5,
+    "valid_pairs": 5,
+    "kestrel_wins": 1,
+    "v10_wins": 4,
+    "ties": 0,
+    "median_delta_seconds": 1.575,
+    "deltas_seconds": [
+      0.57,
+      2.902,
+      1.575,
+      1.819,
+      -1.224
+    ]
+  },
+  "resource_note": "cgroup totals including background tasks; memory is endpoint snapshots, not peak"
+}

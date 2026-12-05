@@ -1,0 +1,47 @@
+[
+  {
+    "roundtrip_ms": 802.318,
+    "js_ms": 130.7,
+    "check_ms": 0.7999999970197678,
+    "click_ms": 129.89999999850988,
+    "before_js_ms": 5.662,
+    "after_js_ms": 665.96,
+    "wall_clock_valid": true
+  },
+  {
+    "roundtrip_ms": 1115.539,
+    "js_ms": 92.6,
+    "check_ms": 1.3000000044703484,
+    "click_ms": 91.29999999701977,
+    "before_js_ms": 7.04,
+    "after_js_ms": 1015.905,
+    "wall_clock_valid": true
+  },
+  {
+    "roundtrip_ms": 2351.209,
+    "js_ms": 73.3,
+    "check_ms": 1,
+    "click_ms": 72.29999999701977,
+    "before_js_ms": 28.977,
+    "after_js_ms": 2248.936,
+    "wall_clock_valid": true
+  },
+  {
+    "roundtrip_ms": 1334.159,
+    "js_ms": 41.9,
+    "check_ms": 1,
+    "click_ms": 40.899999998509884,
+    "before_js_ms": 13.766,
+    "after_js_ms": 1278.499,
+    "wall_clock_valid": true
+  },
+  {
+    "roundtrip_ms": 950.69,
+    "js_ms": 117.1,
+    "check_ms": 7.399999998509884,
+    "click_ms": 109.70000000298023,
+    "before_js_ms": 48.957,
+    "after_js_ms": 784.638,
+    "wall_clock_valid": true
+  }
+]
