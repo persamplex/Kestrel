@@ -1,0 +1,947 @@
+"""OpenAI-compatible API server.
+
+Endpoints:
+  POST /v1/chat/completions  — chat (streaming + non-streaming)
+  GET  /v1/models            — model catalog
+  GET  /v1/projects          — ChatGPT projects
+  GET  /health               — health + Chrome status
+"""
+
+from __future__ import annotations
+
+import os
+import hashlib
+import contextvars
+import asyncio
+import hmac
+import json
+import logging
+import time
+import uuid
+
+from aiohttp import web
+from .kestrel import Runtime, QueueDeadline, queue_slot, mark, active_trace
+
+from .breakers import BreakerKind, BreakerRegistry, CircuitOpenError
+from .cdp_driver import (
+    AuthExpiredError,
+    CDPDriver,
+    GenerationStuckError,
+    RateLimitError,
+    is_rate_limited_text,
+)
+from .config import Config
+from .cross_process_lock import LockAcquisitionError
+from .lock_resolver import MutationLock, OwnedTabRequiredError, resolve_mutation_lock
+
+
+logger = logging.getLogger(__name__)
+
+SHADOW_MODEL = "gpt_shadow"
+
+# Model mapping: user-facing names → ChatGPT web slugs
+MODEL_MAP = {
+    "gpt-5.5": "gpt-5-5",
+    "gpt-5.5-thinking": "gpt-5-5-thinking",
+    "gpt-5.3": "gpt-5-3",
+    "gpt-5.2": "gpt-5-2",
+    "gpt-5.1": "gpt-5-1",
+    "gpt-5": "gpt-5",
+    "gpt-5-mini": "gpt-5-mini",
+    "gpt-5.3-mini": "gpt-5-3-mini",
+    "auto": "auto",
+    SHADOW_MODEL: "auto",
+    # Legacy aliases
+    "gpt-4o": "auto",
+    "gpt-4": "gpt-5",
+    "gpt-3.5-turbo": "gpt-5-mini",
+}
+
+
+class APIServer:
+    """OpenAI-compatible API backed by CDP automation."""
+
+    def __init__(
+        self, config: Config, driver: CDPDriver, breakers: BreakerRegistry | None = None
+    ) -> None:
+        self._config = config
+        self._driver = driver
+        self._cdp_port = config.chrome.cdp_port
+        self._parallel_tabs = config.chatgpt.parallel_tabs
+        self._temporary_default = os.getenv("W2A_TEMPORARY_CHAT", "").lower() in {"1","true","yes"}
+        self._using_temporary = False
+        self._failed_requests = {}
+        self._request_queue = asyncio.Lock()
+        self._warm_task = None
+        from .warm_state import WarmState
+        self._warm_state = WarmState()
+        self._warm_enabled = os.getenv("W2A_WARM_SHADOW", "0") == "1"
+
+        from .recovery_manager import RecoveryManager
+        self._recovery = RecoveryManager(driver)
+        self._request_count = 0
+        self._successful_responses = 0
+        # Health telemetry (event-derived, not polled). These are the only
+        # fields that make sense to cache: they mark WHEN something happened,
+        # not whether something is alive right now (that's computed live in
+        # _handle_health). Without last_successful_send_at, a zombie process
+        # that never connected (cdp_connected=false, requests_served=0) looks
+        # identical to a freshly-started healthy one — both report "waiting".
+        self._started_at = time.time()
+        self._last_error: str | None = None
+        self._last_successful_send_at: float | None = None
+        # Non-rate-limit breaker registry (Phase 4). Injected by Service so the
+        # REST process shares one registry across Chrome + driver + server.
+        # Default-constructed for back-compat with tests that don't pass one.
+        self._breakers = breakers or BreakerRegistry()
+        # Track last conversation for multi-turn continuity
+        self._last_conv_id: str | None = None
+        self._last_project_id: str | None = None
+
+        self._kestrel = Runtime(self._check_auth)
+        self.app = web.Application(client_max_size=10 * 1024 * 1024, middlewares=[self._kestrel.middleware])
+        self.app.on_response_prepare.append(self._kestrel.headers)
+        self.app.router.add_get("/metrics", self._kestrel.metrics)
+        self.app.router.add_post("/v1/chat/completions", self._handle_chat)
+        self.app.router.add_post("/chat/completions", self._handle_chat)
+        self.app.router.add_get("/v1/models", self._handle_models)
+        self.app.router.add_get("/v1/projects", self._handle_projects)
+        self.app.router.add_get("/health", self._handle_health)
+        self.app.router.add_get("/", self._handle_health)
+        self.app.on_cleanup.append(self._stop_warm_task)
+        if self._warm_enabled and os.getenv("W2A_STARTUP_WARM_SHADOW","0")=="1":
+            self.app.on_startup.append(self._start_warm_task)
+
+    async def _start_warm_task(self, app):
+        self._schedule_warm_shadow("instant", self._request_count)
+
+    async def _stop_warm_task(self, app):
+        if self._warm_task is not None:
+            self._warm_task.cancel()
+            await asyncio.gather(self._warm_task, return_exceptions=True)
+
+    def _schedule_warm_shadow(self, effort, request_number):
+        if not self._warm_enabled or self._parallel_tabs:
+            return
+        if self._request_count != request_number:
+            return
+        if self._warm_task is not None and not self._warm_task.done():
+            return
+        context = contextvars.copy_context()
+        context.run(active_trace.set, None)
+        self._warm_task = asyncio.create_task(self._warm_shadow(effort, request_number), context=context)
+
+    async def _warm_shadow(self, effort, request_number):
+        # Warm only a blank private view, never generate/send a message.
+        # Lock order matches the normal REST request path.
+        try:
+            async with self._request_queue:
+                if self._request_count != request_number:
+                    logger.info("Warm shadow skipped: newer request")
+                    return
+                async with MutationLock(self._cdp_port, None):
+                    await self._prepare_warm_shadow(effort, request_number)
+        except Exception as exc:
+            logger.info("Warm shadow preparation skipped: %s",type(exc).__name__)
+
+    async def _prepare_warm_shadow(self, effort, request_number):
+        if self._request_count != request_number or self._recovery.dirty or self._breakers.first_open() is not None:
+            logger.info("Warm shadow skipped: recovery or circuit breaker")
+            return
+        from .spa_navigation import navigate_fresh, archived_draft, matching_draft_predicate
+        from .model_modes import UI
+        from .dom_wait import wait_dom
+        started = time.monotonic()
+        # A terminal response may arrive slightly ahead of the UI's
+        # transition to idle. Never navigate away from active generation.
+        if not await wait_dom(self._driver,
+            "()=>!document.querySelector('[data-testid=stop-button]')",5):
+            logger.info("Warm shadow skipped: generation still active")
+            return
+        # Only warm a signed-in, idle UI with an empty composer. Never
+        # navigate a verification screen, active generation or unsent draft.
+        from .selectors import selectors, visible_editor
+        editor=visible_editor(json.dumps(selectors()["composer"]["editor"]+", "+selectors()["composer"]["fallback"]))
+        safe="(()=>{const e="+editor+";return location.origin==='https://chatgpt.com'&&!!document.querySelector('button[aria-label=\"Select ChatGPT model\"]')&&!!e&&!(e.value||e.textContent||'').trim()&&!document.querySelector('[data-testid=stop-button]');})()"
+        if await self._driver._js_strict(safe,timeout=3) is not True:
+            # At startup the dedicated profile may restore the exact archived
+            # temporary draft. Only the existing guarded SPA path can clear it.
+            saved=archived_draft()
+            document=await self._driver._js_strict("performance.timeOrigin",timeout=3) if saved else None
+            if (not saved or not isinstance(document,(int,float)) or
+                await self._driver._js_strict("("+matching_draft_predicate(document,saved)+")()",timeout=3) is not True):
+                logger.info("Warm shadow skipped: UI not safe to prepare")
+                return
+        self._warm_state.invalidate()
+        # On this profile the New chat UI opens a normal-chat draft.
+        # Prefer direct ordinary navigation, off the request path, to avoid it.
+        prefer_full=os.getenv("W2A_WARM_FULL_NAVIGATION","0")=="1"
+        if prefer_full or not await navigate_fresh(self._driver, True):
+            if await self._driver._js_strict(safe,timeout=3) is not True:
+                logger.info("Warm shadow skipped: UI not safe after SPA attempt")
+                return
+            logger.info("V10 warm fallback: preparing full navigation before next request")
+            await self._driver.navigate_new_chat(temporary=True,force_full=True)
+        # A warm token authorizes navigation reuse ONLY. If an API request
+        # arrived during preparation, don't hold the queue for redundant
+        # model/privacy menu checks: the actual request always checks both.
+        if self._request_count==request_number:
+            controls=UI(self._driver)
+            await controls.set_effort(effort)
+            await controls.unpersonalized()
+        else:
+            logger.info("Warm navigation ready; queued request will verify model/privacy")
+        await self._warm_state.record(self._driver,effort)
+        if self._warm_state.view is not None:
+            logger.info("Warm shadow view prepared in %.3fs",time.monotonic()-started)
+        else:
+            logger.info("Warm shadow skipped: final blank verification failed")
+
+    # ── Auth ──────────────────────────────────────────────────
+
+    def _check_auth(self, request: web.Request) -> web.Response | None:
+        """Check API key if configured. Returns error response or None."""
+        keys = self._config.server.api_keys
+        require_api_key = self._config.server.require_api_key
+        if not keys and not require_api_key:
+            return None
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            key = auth[7:]
+        elif not require_api_key:
+            key = request.query.get("key", "")
+        else:
+            key = ""
+        if not key or not any(
+            hmac.compare_digest(key.encode("utf-8"), value.encode("utf-8"))
+            for value in keys
+        ):
+            return web.json_response(
+                {"error": {"message": "Invalid API key", "type": "auth_error"}},
+                status=401,
+            )
+        return None
+
+    # ── Handlers ──────────────────────────────────────────────
+
+    async def _handle_health(self, request: web.Request) -> web.Response:
+        """Honest health endpoint — observes current reality, not a stale mirror.
+
+        The old version returned ``"waiting"`` when CDP was disconnected, which
+        is indistinguishable from "freshly started, connecting now" — a zombie
+        process (HTTP listener up, CDP never connected) reported the same
+        status as a healthy one. This version distinguishes four states:
+
+        - ``starting``: listener up, driver not yet connected, never served
+        - ``healthy``: Chrome alive AND driver connected
+        - ``degraded``: Chrome alive but driver disconnected (zombie/recovering)
+        - ``broken``: Chrome itself unreachable
+
+        Live fields (chrome_running, driver_connected) are computed fresh on
+        each call — /health is infrequent (supervisor poll), and cached state
+        would lag reality. Event-derived fields (started_at, last_error,
+        last_successful_send_at, requests_served) are tracked on the instance.
+        """
+        if (err := self._check_auth(request)) is not None:
+            return err
+
+        import urllib.request
+
+        driver_connected = bool(getattr(self._driver, "is_connected", False))
+
+        # Chrome liveness: cheap HTTP GET to /json/version. If Chrome is dead,
+        # this fails fast (connection refused). Run synchronously — /health is
+        # infrequent and the call is sub-millisecond on loopback.
+        chrome_running = False
+        try:
+            loop = asyncio.get_event_loop()
+
+            def _probe():
+                try:
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    with opener.open(
+                        f"http://127.0.0.1:{self._cdp_port}/json/version", timeout=2
+                    ) as r:
+                        return r.status == 200
+                except Exception:
+                    return False
+
+            chrome_running = await loop.run_in_executor(None, _probe)
+        except Exception:
+            chrome_running = False
+
+        # Status logic — zombie case (Chrome up, driver dead) is "degraded",
+        # never "ok"/"waiting". The old "waiting" non-answer is gone.
+        if not chrome_running:
+            status = "broken"
+        elif not driver_connected:
+            status = "degraded"
+        elif self._last_successful_send_at is None:
+            status = "starting"
+        else:
+            status = "healthy"
+
+        # An open breaker can only DOWNGRADE starting|healthy -> degraded. It
+        # must never override "broken" (Chrome down is a harder failure than a
+        # tripped circuit) and never force "broken" — auth_required is serious,
+        # but "broken" invites a destructive supervisor restart, while
+        # "degraded" correctly signals "up but refusing some/all traffic". A
+        # disconnect-degraded stays degraded (not worse).
+        if status in ("starting", "healthy") and self._breakers.first_open() is not None:
+            status = "degraded"
+
+        # Current-state summary, distinct from the historical/latching last_error.
+        open_kinds = [k.value for k in BreakerKind if self._breakers.is_open(k)]
+
+        return web.json_response(
+            {
+                "status": status,
+                "chrome_running": chrome_running,
+                "cdp_connected": driver_connected,
+                "driver_connected": driver_connected,
+                "requests_served": self._request_count,
+                "successful_responses": self._successful_responses,
+                "ready": bool(chrome_running and driver_connected and not open_kinds),
+                "verified_response": self._last_successful_send_at is not None,
+                "started_at": self._started_at,
+                "last_successful_send_at": self._last_successful_send_at,
+                "last_error": self._last_error,
+                "open_breakers": open_kinds,
+                "breakers": self._breakers.snapshot(),
+            }
+        )
+
+    async def _handle_models(self, request: web.Request) -> web.Response:
+        if err := self._check_auth(request):
+            return err
+        from .model_modes import MODEL_IDS
+        return web.json_response({"object":"list","data":[
+            {"id":m,"object":"model","created":1700000000,"owned_by":"chatgpt-web"}
+            for m in MODEL_IDS]})
+
+    async def _handle_projects(self, request: web.Request) -> web.Response:
+        if err := self._check_auth(request):
+            return err
+        try:
+            projects = await self._driver.get_projects()
+        except Exception as e:
+            logger.error("Failed to get projects: %s", e)
+            projects = []
+        return web.json_response({"object": "list", "data": projects})
+
+    async def _handle_chat(self, request: web.Request) -> web.Response:
+        if err := self._check_auth(request):
+            return err
+
+        self._request_count += 1
+        request_number = self._request_count
+
+        try:
+            body = await request.json()
+        except json.JSONDecodeError:
+            return web.json_response(
+                {"error": {"message": "Invalid JSON", "type": "invalid_request_error"}},
+                status=400,
+            )
+
+        if not isinstance(body, dict):
+            return web.json_response({"error":{"message":"Request body must be an object","type":"invalid_request_error"}}, status=400)
+        messages = body.get("messages", [])
+        if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+            return web.json_response({"error":{"message":"messages must be an array of objects","type":"invalid_request_error"}},status=400)
+        if not isinstance(body.get("stream", False), bool):
+            return web.json_response({"error":{"message":"stream must be boolean","type":"invalid_request_error"}},status=400)
+        if body.get("metadata") is not None and not isinstance(body["metadata"], dict):
+            return web.json_response({"error":{"message":"metadata must be an object","type":"invalid_request_error"}},status=400)
+        if not messages:
+            return web.json_response(
+                {"error": {"message": "No messages provided", "type": "invalid_request_error"}},
+                status=400,
+            )
+
+        from .model_modes import resolve_mode, ID_RE, UI
+        stream = body.get("stream", False)
+        temporary = body.get("temporary_chat", self._temporary_default)
+        if not isinstance(temporary, bool):
+            return web.json_response({"error":{"message":"temporary_chat must be boolean"}},status=400)
+        try:
+            model, shadow, effort = resolve_mode(body.get("model", self._config.chatgpt.default_model), temporary)
+        except ValueError as exc:
+            return web.json_response({"error":{"message":str(exc)}},status=400)
+        temporary = shadow
+        project_id = (body.get("project_id") or body.get("gizmo_id")
+            or (body.get("metadata", {}) or {}).get("project_id")
+            or (None if shadow else self._config.chatgpt.default_project_id))
+        conversation_id = body.get("conversation_id")
+        if conversation_id is not None and (not isinstance(conversation_id,str) or not ID_RE.fullmatch(conversation_id)):
+            return web.json_response({"error":{"message":"conversation_id must be a UUID, not a URL"}},status=400)
+        if temporary and (conversation_id or project_id):
+            return web.json_response({"error":{"message":"Shadow cannot continue a saved conversation or project"}},status=400)
+        if "conversation_url" in body:
+            return web.json_response({"error":{"message":"Use conversation_id, not conversation_url"}},status=400)
+
+        # Build conversation text from all messages
+        # Includes prior assistant context for stateless clients (OpenAI SDK)
+        system_parts = []
+        conversation_lines = []
+        user_msg_count = 0
+        MAX_HISTORY_TURNS = 10  # Cap to avoid textarea overflow
+
+        for msg in messages:
+            role = msg.get("role", "")
+            content = msg.get("content", "")
+            if isinstance(content, list):
+                content = "\n".join(
+                    p.get("text", "") if isinstance(p, dict) else str(p) for p in content
+                )
+            else:
+                content = str(content)
+
+            if role == "system":
+                system_parts.append(content)
+            elif role == "user":
+                conversation_lines.append(f"[User]\n{content}")
+                user_msg_count += 1
+            elif role == "assistant":
+                conversation_lines.append(f"[Assistant]\n{content}")
+
+        # Trim to last N turns if too many messages
+        if len(conversation_lines) > MAX_HISTORY_TURNS * 2:
+            conversation_lines = conversation_lines[-(MAX_HISTORY_TURNS * 2) :]
+
+        # Verify at least one user message exists
+        if user_msg_count == 0:
+            return web.json_response(
+                {"error": {"message": "No user message", "type": "invalid_request_error"}},
+                status=400,
+            )
+
+        # Compose final text
+        prefix = ""
+        if system_parts:
+            prefix = "[System Instructions]\n" + "\n".join(system_parts) + "\n\n"
+        full_text = prefix + "\n".join(conversation_lines)
+
+        model_slug = "gpt-6.2-thinking" if effort != "instant" else "gpt-6.2"
+        response_model = model
+        timeout = self._config.server.request_timeout
+
+        logger.info(
+            "Request #%d: model=%s->%s conv=%s project=%s stream=%s message_chars=%d",
+            self._request_count,
+            model,
+            model_slug,
+            conversation_id,
+            project_id,
+            stream,
+            len(full_text),
+        )
+
+        fingerprint = hashlib.sha256(json.dumps(
+            [request.headers.get("Authorization", ""), model, conversation_id, project_id, temporary, full_text],
+            ensure_ascii=False, separators=(",", ":")
+        ).encode()).digest()
+
+        # Serialize — cross-process lock so MCP + REST don't corrupt each other
+        try:
+            # Circuit-open fail-fast (Phase 4 PR2): refuse before touching Chrome
+            # if a breaker is open. Placed inside the try so it flows through
+            # the except below → _error_response + _last_error, consistent with
+            # every other failure path. Checked before acquiring the lock so a
+            # process that already knows it will refuse doesn't block on the
+            # browser lock. If AUTH_EXPIRED is open, probes auth recovery first
+            # (the user may have logged back in).
+            await self._check_circuit_or_recover()
+
+            # PR4/5: per-target lock in parallel mode (port-wide otherwise).
+            # Resolver raises OwnedTabRequiredError (→ 503) if parallel mode
+            # has no owned target rather than silently degrading to the port
+            # lock (split-brain guard). When parallel mode is OFF, skip the
+            # resolver entirely and use the cached port — preserves the exact
+            # legacy path (the resolver would read driver.port, which is the
+            # same value but needlessly couples the legacy path to the driver).
+            if self._parallel_tabs:
+                _port, _key = resolve_mutation_lock(self._driver, True)
+            else:
+                _port, _key = self._cdp_port, None
+            queued_at=time.monotonic()
+            mark("queue_enter")
+            async with queue_slot(self._request_queue, self._kestrel.queue_seconds):
+                mark("local_lock")
+                async with MutationLock(_port, _key):
+                    mark("lock_acquired")
+                    logger.info("API queue wait %.3fs",time.monotonic()-queued_at)
+                    # Drift guard (parallel mode only): if the owned target changed
+                    # while we waited for the lock, the key we hold no longer names
+                    # the active tab. Fail retryably instead of mutating under a
+                    # stale key.
+                    if self._parallel_tabs:
+                        _, _current_key = resolve_mutation_lock(self._driver, True)
+                        if _current_key != _key:
+                            raise OwnedTabRequiredError(
+                                "owned target changed while waiting for mutation lock"
+                            )
+                    # Second circuit-open check, now that we hold the lock. A
+                    # concurrent request may have tripped a breaker while we were
+                    # waiting. Without this, we'd drive Chrome despite the process
+                    # already knowing the circuit is open.
+                    await self._check_circuit_or_recover()
+
+                    now = time.monotonic()
+                    self._failed_requests = {k:v for k,v in self._failed_requests.items() if v > now}
+                    if fingerprint in self._failed_requests:
+                        logger.warning("Repeated failed request blocked before browser interaction")
+                        return web.json_response({"error": {"message": "Duplicate of a recently failed request",
+                            "type": "invalid_request_error", "code": "duplicate_failed_request"}},
+                            status=422, headers={"x-should-retry":"false"})
+                    try:
+                        # No implicit conversation sharing between API requests.
+                        mark("recovery_start")
+                        await self._recovery.prepare()
+                        mark("recovery_end")
+                        mark("navigation_start")
+                        nav_started = time.monotonic()
+                        if temporary:
+                            if not await self._warm_state.consume(self._driver,effort):
+                                await self._driver.navigate_new_chat(temporary=True)
+                            else:
+                                logger.info("Smart warm view validated; navigation reused")
+                        elif conversation_id:
+                            self._warm_state.invalidate()
+                            await self._driver.navigate_conversation(conversation_id)
+                        else:
+                            self._warm_state.invalidate()
+                            await self._driver.navigate_new_chat(gizmo_id=project_id)
+                            self._last_project_id = project_id
+
+                        mark("navigation_end")
+                        logger.info("Pre-send navigation %.3fs",time.monotonic()-nav_started)
+                        self._using_temporary = temporary
+                        controls = UI(self._driver)
+                        mark("validation_start")
+                        mode_started = time.monotonic()
+                        await controls.set_effort(effort)
+                        if temporary:
+                            await controls.unpersonalized()
+                        mark("validation_end")
+                        logger.info("Pre-send mode/privacy %.3fs",time.monotonic()-mode_started)
+                        if conversation_id:
+                            url = await self._driver._js_strict("location.href")
+                            if not self._driver._is_url_at_conversation(url, conversation_id):
+                                raise RuntimeError("Requested conversation not confirmed")
+                        successful_before = self._last_successful_send_at
+                        if stream:
+                            response = await self._stream_response(request, response_model, full_text, timeout)
+                        else:
+                            response = await self._full_response(request, response_model, full_text, timeout)
+                        if not response.get("send_failed", False):
+                            if (temporary and response.status == 200 and
+                                self._last_successful_send_at != successful_before):
+                                self._schedule_warm_shadow(effort, request_number)
+                            return response
+                    except (Exception, asyncio.CancelledError) as exc:
+                        self._warm_state.invalidate()
+                        self._recovery.mark_failed(exc)
+                        self._failed_requests[fingerprint] = time.monotonic() + 300
+                        raise
+                    self._recovery.mark_failed(RuntimeError("stream failed"))
+                    self._failed_requests[fingerprint] = time.monotonic() + 300
+                    return response
+
+        except Exception as e:
+            logger.error("Chat error: %s", e, exc_info=True)
+            self._last_error = f"{type(e).__name__}: {e}"
+            response = self._error_response(e)
+            response.headers["x-should-retry"] = "false"
+            return response
+
+    async def _check_circuit_or_recover(self) -> None:
+        """Fail-fast if a breaker is open, with one exception: if AUTH_EXPIRED
+        is the open breaker, probe auth recovery first (the user may have logged
+        back in via the browser since the trip). If recovery succeeds the breaker
+        is reset and the request proceeds; if it fails, or if a non-auth breaker
+        is open, raise CircuitOpenError.
+
+        Called at each fail-fast checkpoint (pre-lock, post-lock, streaming
+        pre-prepare). Does NOT drive a chat send — recovery is a lightweight
+        ``/api/auth/session`` token fetch via ``driver.recover_auth()``.
+        """
+        open_kind = self._breakers.first_open()
+        if open_kind is None:
+            return
+        if open_kind is BreakerKind.AUTH_EXPIRED:
+            if await self._driver.recover_auth():
+                # Auth restored — re-check in case another breaker is also open.
+                open_kind = self._breakers.first_open()
+                if open_kind is None:
+                    return
+        raise CircuitOpenError(open_kind)
+
+    # ── Error mapping ─────────────────────────────────────────
+
+    def _error_response(self, exc: Exception) -> web.Response:
+        """Map a driver exception to an OpenAI-shaped error response.
+
+        - RateLimitError → HTTP 429 with the canonical OpenAI
+          ``rate_limit_exceeded`` type/code and a ``Retry-After`` header, so any
+          OpenAI-aware agent framework (SDK, LangChain, LlamaIndex) automatically
+          backs off and retries with zero client integration.
+        - AuthExpiredError → HTTP 401 ``invalid_api_key`` — the ChatGPT session
+          expired; previously this surfaced as silent empty data or a generic
+          timeout.
+        - GenerationStuckError → HTTP 504 ``generation_stuck`` — the generation
+          stalled (no DOM progress within the stall window); the phase is in the
+          message for diagnosis.
+        - Everything else stays a 500 ``server_error`` (a real failure, not
+          retriable).
+        """
+        from .model_modes import ModeUnavailable
+        if isinstance(exc, QueueDeadline):
+            return web.json_response({"error":{"message":str(exc),"code":"queue_timeout","type":"server_error"}},status=503)
+        if isinstance(exc, ModeUnavailable):
+            return web.json_response({"error":{"message":str(exc),"code":"model_or_privacy_unavailable"}},status=503)
+        if isinstance(exc, RateLimitError):
+            retry_after = str(int(exc.retry_after))
+            return web.json_response(
+                {
+                    "error": {
+                        "message": str(exc),
+                        "type": "rate_limit_exceeded",
+                        "param": None,
+                        "code": "rate_limit_exceeded",
+                    }
+                },
+                status=429,
+                headers={"Retry-After": retry_after},
+            )
+        if isinstance(exc, AuthExpiredError):
+            return web.json_response(
+                {
+                    "error": {
+                        "message": str(exc),
+                        "type": "invalid_api_key",
+                        "param": None,
+                        "code": "invalid_api_key",
+                    }
+                },
+                status=401,
+            )
+        if isinstance(exc, GenerationStuckError):
+            return web.json_response(
+                {
+                    "error": {
+                        "message": str(exc),
+                        "type": "server_error",
+                        "param": None,
+                        "code": "generation_stuck",
+                    }
+                },
+                status=504,
+            )
+        if isinstance(exc, LockAcquisitionError):
+            return web.json_response(
+                {
+                    "error": {
+                        "message": str(exc),
+                        "type": "server_error",
+                        "param": None,
+                        "code": "lock_timeout",
+                    }
+                },
+                status=503,
+            )
+        if isinstance(exc, CircuitOpenError):
+            return web.json_response(
+                {
+                    "error": {
+                        "message": (
+                            f"Circuit open for {exc.kind.value} — cooling down. Retry later."
+                        ),
+                        "type": "server_error",
+                        "param": None,
+                        "code": "circuit_open",
+                    }
+                },
+                status=503,
+            )
+        if isinstance(exc, OwnedTabRequiredError):
+            return web.json_response(
+                {
+                    "error": {
+                        "message": f"{exc}. Retry later.",
+                        "type": "server_error",
+                        "param": None,
+                        "code": "owned_tab_required",
+                    }
+                },
+                status=503,
+            )
+        return web.json_response(
+            {"error": {"message": str(exc), "type": "server_error"}},
+            status=500,
+        )
+
+    # ── Response formatters ───────────────────────────────────
+
+    async def _full_response(
+        self, request: web.Request, model: str, text: str, timeout: float
+    ) -> web.Response:
+        """Non-streaming: collect all chunks, return one JSON.
+
+        A rate-limit error ends this attempt.
+        """
+        # P1: resolve model-aware detector budgets from config.
+        from .completion_detector import DetectorBudgets
+
+        backend_model = "gpt-6.2-thinking" if model.endswith(("-medium","-high")) else "gpt-6.2"
+        budgets = DetectorBudgets.from_config(self._config.chatgpt, backend_model)
+
+        async def _send_and_collect() -> str:
+            collected = []
+            async for chunk in self._driver.send_and_stream(
+                text, timeout=timeout, budgets=budgets, model=backend_model,
+            ):
+                if chunk.delta:
+                    mark("first_content")
+                    mark("last_content", replace=True)
+                    collected.append(chunk.delta)
+            return "".join(collected)
+
+        full_text = await _send_and_collect()
+
+        from .model_modes import public_conversation_id
+        conv_id = public_conversation_id(model, self._driver._current_conv_id)
+        self._last_conv_id = conv_id
+        self._last_successful_send_at = time.time()
+        self._successful_responses += 1
+
+        return web.json_response(
+            {
+                "id": f"chatcmpl-{uuid.uuid4().hex[:29]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": model,
+                **({"conversation_id": conv_id} if conv_id is not None else {}),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": full_text},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            }
+        )
+
+    async def _stream_response(
+        self, request: web.Request, model: str, text: str, timeout: float
+    ) -> web.Response:
+        """Streaming: SSE chunks as they arrive.
+
+        Rate-limit handling for streaming is split, because once
+        ``resp.prepare()`` commits the HTTP 200 status we can no longer send a
+        429:
+
+        - **Pre-flight** (before prepare): a single DOM scan. If throttled, we return a
+          proper 429 here while the status is still changeable.
+        - **Mid-stream** (after prepare): a throttle is rare here (pre-flight
+          cleared it), but if one occurs it falls back to the inline
+          ``[Error: ...]`` SSE chunk — documented as a known limitation.
+        """
+        # P1: resolve model-aware detector budgets from config.
+        from .completion_detector import DetectorBudgets
+
+        backend_model = "gpt-6.2-thinking" if model.endswith(("-medium","-high")) else "gpt-6.2"
+        budgets = DetectorBudgets.from_config(self._config.chatgpt, backend_model)
+
+        async def _preflight() -> None:
+            """Raise RateLimitError if the pop-up is present right now."""
+            try:
+                scan = await self._driver._js_strict(
+                    "(function(){var t=(document.body&&document.body.innerText)||'';"
+                    "return JSON.stringify({text:t.slice(0,4000)});})()",
+                    timeout=10,
+                )
+            except Exception:
+                # CDP/JS error during scan — assume no rate limit (proceed).
+                return
+            try:
+                body = json.loads(scan).get("text", "") if scan else ""
+            except (json.JSONDecodeError, TypeError):
+                body = ""
+            if is_rate_limited_text(body):
+                raise RateLimitError.from_text(body)
+
+        await _preflight()
+
+        # Circuit-open fail-fast (Phase 4 PR2): final check, after rate-limit
+        # preflight but still before prepare() commits HTTP 200. A breaker may
+        # have opened during model selection/navigation. After prepare() no
+        # status change is possible, so this must stay pre-prepare.
+        await self._check_circuit_or_recover()
+
+        resp = web.StreamResponse()
+        resp.content_type = "text/event-stream"
+        resp.headers["Cache-Control"] = "no-cache"
+        resp.headers["Connection"] = "keep-alive"
+        await resp.prepare(request)
+
+        cid = f"chatcmpl-{uuid.uuid4().hex[:29]}"
+        created = int(time.time())
+
+        # Role chunk
+        await self._send_sse(
+            resp,
+            {
+                "id": cid,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": ""},
+                        "finish_reason": None,
+                    }
+                ],
+            },
+        )
+
+        try:
+            async for chunk in self._driver.send_and_stream(
+                text, timeout=timeout, budgets=budgets, model=backend_model,
+            ):
+                if chunk.delta:
+                    mark("first_content")
+                    mark("last_content", replace=True)
+                    await self._send_sse(
+                        resp,
+                        {
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"content": chunk.delta},
+                                    "finish_reason": None,
+                                }
+                            ],
+                        },
+                    )
+                if chunk.finish_reason:
+                    from .model_modes import public_conversation_id
+                    conv_id = public_conversation_id(model, self._driver._current_conv_id)
+                    self._last_conv_id = conv_id
+                    if chunk.finish_reason == "stop":
+                        self._last_successful_send_at = time.time()
+                        self._successful_responses += 1
+                    await self._send_sse(
+                        resp,
+                        {
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            **({"conversation_id": conv_id} if conv_id is not None else {}),
+                            "choices": [
+                                {"index": 0, "delta": {}, "finish_reason": chunk.finish_reason}
+                            ],
+                        },
+                    )
+        except RateLimitError as e:
+            resp["send_failed"] = True
+            # Mid-stream throttle (rare after pre-flight). Status is locked at
+            # 200, so we can't upgrade to 429; surface as an inline error chunk
+            # with a recognizable marker so clients can detect it.
+            logger.warning("Mid-stream rate limit: %s", e)
+            await self._send_sse(
+                resp,
+                {
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "content": f"\n\n[Error: rate_limit_exceeded — retry in {e.retry_after}s]"
+                            },
+                            "finish_reason": "error",
+                        }
+                    ],
+                },
+            )
+        except AuthExpiredError:
+            resp["send_failed"] = True
+            # Session expired mid-stream (status locked at 200). Surface with a
+            # recognizable marker so clients can prompt re-login.
+            logger.warning("Mid-stream auth expiry")
+            await self._send_sse(
+                resp,
+                {
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": "\n\n[Error: auth_expired — re-login required]"},
+                            "finish_reason": "error",
+                        }
+                    ],
+                },
+            )
+        except GenerationStuckError as e:
+            resp["send_failed"] = True
+            # Generation stalled mid-stream (status locked at 200). Surface the
+            # phase + duration so the client can decide whether to retry.
+            logger.warning("Mid-stream generation stuck: %s", e)
+            await self._send_sse(
+                resp,
+                {
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "content": f"\n\n[Error: generation_stuck — stalled in {e.phase} for {e.stalled_for_s:.0f}s]"
+                            },
+                            "finish_reason": "error",
+                        }
+                    ],
+                },
+            )
+        except Exception as e:
+            resp["send_failed"] = True
+            logger.error("Stream error: %s", e)
+            await self._send_sse(
+                resp,
+                {
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": f"\n\n[Error: {e}]"},
+                            "finish_reason": "error",
+                        }
+                    ],
+                },
+            )
+
+        await resp.write(b"data: [DONE]\n\n")
+        await resp.write_eof()
+        return resp
+
+    @staticmethod
+    async def _send_sse(resp: web.StreamResponse, data: dict) -> None:
+        await resp.write(f"data: {json.dumps(data)}\n\n".encode())
