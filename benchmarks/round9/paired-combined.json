@@ -1,0 +1,355 @@
+{
+  "prompts": {
+    "baseline": "Reply with exactly PONG.",
+    "short": "Say PONG.",
+    "direct": "Reply immediately with PONG only."
+  },
+  "samples": [
+    {
+      "engine": "V10",
+      "variant": "baseline",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 6.228,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 6.228,
+      "block": 0
+    },
+    {
+      "engine": "Kestrel",
+      "variant": "baseline",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 7.226,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 7.226,
+      "stages": {
+        "total_ms": 7188.022,
+        "queue_ms": 0.112,
+        "navigation_ms": 16.067,
+        "validation_ms": 1414.759,
+        "submit_ms": 1995.616,
+        "button_to_identity_ms": 1676.236,
+        "identity_to_first_content_ms": 3757.898,
+        "post_ack_ms": 3755.423,
+        "cdp_calls": 36
+      },
+      "block": 0
+    },
+    {
+      "engine": "Kestrel",
+      "variant": "short",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 6.832,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 6.833,
+      "stages": {
+        "total_ms": 6792.05,
+        "queue_ms": 2070.894,
+        "navigation_ms": 4.705,
+        "validation_ms": 877.946,
+        "submit_ms": 1275.538,
+        "button_to_identity_ms": 1028.788,
+        "identity_to_first_content_ms": 2561.837,
+        "post_ack_ms": 2558.815,
+        "cdp_calls": 37
+      },
+      "block": 0
+    },
+    {
+      "engine": "V10",
+      "variant": "short",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 4.269,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 4.269,
+      "block": 0
+    },
+    {
+      "engine": "V10",
+      "variant": "direct",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 5.943,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 5.943,
+      "block": 0
+    },
+    {
+      "engine": "Kestrel",
+      "variant": "direct",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 4.537,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 4.537,
+      "stages": {
+        "total_ms": 4500.592,
+        "queue_ms": 0.087,
+        "navigation_ms": 7.019,
+        "validation_ms": 663.326,
+        "submit_ms": 1361.583,
+        "button_to_identity_ms": 1020.309,
+        "identity_to_first_content_ms": 2486.103,
+        "post_ack_ms": 2464.873,
+        "cdp_calls": 37
+      },
+      "block": 0
+    },
+    {
+      "engine": "Kestrel",
+      "variant": "short",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 6.17,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 6.17,
+      "stages": {
+        "total_ms": 6125.512,
+        "queue_ms": 0.081,
+        "navigation_ms": 5.117,
+        "validation_ms": 1527.434,
+        "submit_ms": 1825.13,
+        "button_to_identity_ms": 1206.675,
+        "identity_to_first_content_ms": 2766.196,
+        "post_ack_ms": 2763.988,
+        "cdp_calls": 35
+      },
+      "block": 1
+    },
+    {
+      "engine": "V10",
+      "variant": "short",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 4.655,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 4.655,
+      "block": 1
+    },
+    {
+      "engine": "V10",
+      "variant": "direct",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 6.181,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 6.182,
+      "block": 1
+    },
+    {
+      "engine": "Kestrel",
+      "variant": "direct",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 4.903,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 4.904,
+      "stages": {
+        "total_ms": 4862.411,
+        "queue_ms": 0.089,
+        "navigation_ms": 6.936,
+        "validation_ms": 523.883,
+        "submit_ms": 1696.182,
+        "button_to_identity_ms": 1317.291,
+        "identity_to_first_content_ms": 2633.279,
+        "post_ack_ms": 2631.845,
+        "cdp_calls": 37
+      },
+      "block": 1
+    },
+    {
+      "engine": "Kestrel",
+      "variant": "baseline",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 7.022,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 7.022,
+      "stages": {
+        "total_ms": 6981.575,
+        "queue_ms": 1768.254,
+        "navigation_ms": 5.688,
+        "validation_ms": 878.074,
+        "submit_ms": 1131.067,
+        "button_to_identity_ms": 807.482,
+        "identity_to_first_content_ms": 3193.724,
+        "post_ack_ms": 3189.403,
+        "cdp_calls": 37
+      },
+      "block": 1
+    },
+    {
+      "engine": "V10",
+      "variant": "baseline",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 5.112,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 5.114,
+      "block": 1
+    },
+    {
+      "engine": "V10",
+      "variant": "direct",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 4.624,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 4.625,
+      "block": 2
+    },
+    {
+      "engine": "Kestrel",
+      "variant": "direct",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 7.242,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 7.242,
+      "stages": {
+        "total_ms": 7202.723,
+        "queue_ms": 0.096,
+        "navigation_ms": 5.45,
+        "validation_ms": 1782.252,
+        "submit_ms": 2951.725,
+        "button_to_identity_ms": 2389.174,
+        "identity_to_first_content_ms": 2459.492,
+        "post_ack_ms": 2458.516,
+        "cdp_calls": 35
+      },
+      "block": 2
+    },
+    {
+      "engine": "Kestrel",
+      "variant": "baseline",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 7.454,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 7.455,
+      "stages": {
+        "total_ms": 7407.676,
+        "queue_ms": 1912.782,
+        "navigation_ms": 24.693,
+        "validation_ms": 903.36,
+        "submit_ms": 1674.768,
+        "button_to_identity_ms": 1496.523,
+        "identity_to_first_content_ms": 2891.114,
+        "post_ack_ms": 2888.531,
+        "cdp_calls": 35
+      },
+      "block": 2
+    },
+    {
+      "engine": "V10",
+      "variant": "baseline",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 5.081,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 5.081,
+      "block": 2
+    },
+    {
+      "engine": "V10",
+      "variant": "short",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 6.681,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 6.681,
+      "block": 2
+    },
+    {
+      "engine": "Kestrel",
+      "variant": "short",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 5.333,
+      "response_chars": 4,
+      "finish_reason": "stop",
+      "seconds": 5.333,
+      "stages": {
+        "total_ms": 5290.676,
+        "queue_ms": 0.099,
+        "navigation_ms": 4.95,
+        "validation_ms": 1072.476,
+        "submit_ms": 1662.687,
+        "button_to_identity_ms": 1051.97,
+        "identity_to_first_content_ms": 2553.986,
+        "post_ack_ms": 2546.296,
+        "cdp_calls": 37
+      },
+      "block": 2
+    }
+  ],
+  "summary": {
+    "V10": {
+      "baseline": {
+        "n": 3,
+        "successful": 3,
+        "failed": 0,
+        "p50_seconds": 5.114,
+        "p95_seconds": 6.228
+      },
+      "short": {
+        "n": 3,
+        "successful": 3,
+        "failed": 0,
+        "p50_seconds": 4.655,
+        "p95_seconds": 6.681
+      },
+      "direct": {
+        "n": 3,
+        "successful": 3,
+        "failed": 0,
+        "p50_seconds": 5.943,
+        "p95_seconds": 6.182
+      }
+    },
+    "Kestrel": {
+      "baseline": {
+        "n": 3,
+        "successful": 3,
+        "failed": 0,
+        "p50_seconds": 7.226,
+        "p95_seconds": 7.455
+      },
+      "short": {
+        "n": 3,
+        "successful": 3,
+        "failed": 0,
+        "p50_seconds": 6.17,
+        "p95_seconds": 6.833
+      },
+      "direct": {
+        "n": 3,
+        "successful": 3,
+        "failed": 0,
+        "p50_seconds": 4.904,
+        "p95_seconds": 7.242
+      }
+    }
+  },
+  "note": "Observed UI/API latency, not isolated upstream inference. Failed responses excluded from timing medians, included in counts."
+}
