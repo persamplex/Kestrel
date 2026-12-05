@@ -1,0 +1,23 @@
+[Unit]
+Description=Temporary ChatGPT browser sign-in
+Wants=network-online.target
+After=network-online.target chatgpt-web2api.service
+Conflicts=chatgpt-web2api.service
+OnSuccess=chatgpt-web2api.service
+
+[Service]
+Type=exec
+User=chatgpt-web2api
+Group=chatgpt-web2api
+Environment=HOME=/var/lib/chatgpt-web2api
+Environment=NO_PROXY=127.0.0.1,localhost
+Environment=W2A_USER_DATA_DIR=/var/lib/chatgpt-web2api/chrome-profile
+EnvironmentFile=/etc/chatgpt-web2api.env
+StateDirectory=chatgpt-web2api
+StateDirectoryMode=0700
+RuntimeDirectory=chatgpt-web2api-login
+RuntimeDirectoryMode=0700
+WorkingDirectory=/var/lib/chatgpt-web2api
+UMask=0077
+ExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1280x900x24 -nolisten tcp" /opt/chatgpt-web2api/venv/bin/python -m chatgpt_web2api.server_login
+TimeoutStopSec=30s

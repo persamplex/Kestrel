@@ -1,8 +1,8 @@
-FROM python:3.11-slim
+FROM chatgpt-web2api:v10-queue-fast-20261205
+USER root
 WORKDIR /app
-COPY pyproject.toml /app/
 COPY chatgpt_web2api /app/chatgpt_web2api
-RUN pip install --no-cache-dir .
-ENV PYTHONUNBUFFERED=1
-EXPOSE 8080
-CMD ["python", "-m", "chatgpt_web2api", "serve"]
+COPY pyproject.toml README.md /app/
+ENV PYTHONPATH=/app KESTREL_MAX_INFLIGHT=8 KESTREL_QUEUE_SECONDS=30
+LABEL org.opencontainers.image.title="Web2API Kestrel" org.opencontainers.image.version="0.4.4"
+USER web2api

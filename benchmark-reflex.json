@@ -1,0 +1,57 @@
+{
+  "polling": {
+    "detection_ms": {
+      "n": 10,
+      "p50": 137.8,
+      "p95": 300.1
+    },
+    "cdp_calls": {
+      "n": 10,
+      "p50": 4,
+      "p95": 4
+    },
+    "samples_ms": [
+      34.5,
+      300.1,
+      262.3,
+      236.7,
+      201,
+      155.4,
+      137.8,
+      90.7,
+      56.2,
+      71.1
+    ]
+  },
+  "reflex": {
+    "detection_ms": {
+      "n": 10,
+      "p50": 20.3,
+      "p95": 23.9
+    },
+    "cdp_calls": {
+      "n": 10,
+      "p50": 2,
+      "p95": 2
+    },
+    "samples_ms": [
+      20.2,
+      21.3,
+      21.2,
+      20.2,
+      20.3,
+      19.9,
+      20.1,
+      20.3,
+      23.9,
+      20.5
+    ]
+  },
+  "guards": {
+    "rate_limit": "pass",
+    "route_drift": "pass",
+    "stream_order": "pass",
+    "rewrite_rejected": "pass",
+    "wrong_prompt_rejected": "pass"
+  }
+}

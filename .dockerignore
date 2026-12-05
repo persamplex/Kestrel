@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+**/__pycache__
+**/*.pyc
+**/*.pre-public
+**/api.env
+**/preserved-draft-*.json
+data
+backups
+lifecycle-lab
+
+# Local runtime secret
+runtime.env
