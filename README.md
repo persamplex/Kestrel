@@ -52,3 +52,7 @@ Six paired PONG trials, twelve correct responses. The latest evidence is in [the
 ## Round 4: warm scheduling experiments
 
 Two experimental versions were built, deployed and measured in six paired PONG trials (12/12 correct responses). Neither improved observed end-to-end latency over 0.4.4, so the baseline was restored. The source branches, raw measurements and rejected hypotheses are documented in the [Round 4 report](docs/round4-report.md). The main runtime remains 0.4.4.
+
+## Round 5: send-readiness and stage timing
+
+0.4.7 experimental branch: local readiness median 117.1 → 10.8 ms; live candidate median 7.659 s versus 0.4.4 baseline 8.282 s (two pairs per batch, not a causal speedup). V10 remains ahead. 63 tests passed, one skipped. See [Round 5 report](docs/round5-report.md) for all measurements and limitations.
