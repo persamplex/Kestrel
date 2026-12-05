@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chatgpt-web2api"
+dynamic = ["version"]
+description = "Local OpenAI-compatible proxy for a signed-in ChatGPT tab in Chrome"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "aiohttp>=3.9,<4",
+  "websockets>=13,<17",
+  "portalocker>=2.8,<4",
+  "mcp>=1.8,<2",
+  "pydantic>=2,<3",
+  "uvicorn",
+  "starlette",
+]
+
+[project.scripts]
+chatgpt-web2api = "chatgpt_web2api.__main__:main"
+
+[project.urls]
+Repository = "https://github.com/persamplex/chatgpt2api"
+Issues = "https://github.com/persamplex/chatgpt2api/issues"
+
+[tool.setuptools.dynamic]
+version = {attr = "chatgpt_web2api.__version__"}
+
+[tool.setuptools.packages.find]
+include = ["chatgpt_web2api*"]
+
+[tool.setuptools.package-data]
+chatgpt_web2api = ["guide.md"]

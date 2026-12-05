@@ -1,0 +1,224 @@
+"""Run a temporary remote browser and hand its profile back to the API service."""
+
+import asyncio
+import json
+import os
+import secrets
+import signal
+import string
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import aiohttp
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed, WebSocketException
+
+from .config import Config
+from .selectors import selectors, visible_editor
+
+LOGIN_TIMEOUT = 900
+VNC_PORT = 5908
+WEB_PORT = 6080
+SESSION_CHECK = """(async () => {
+    if (location.origin !== "https://chatgpt.com") return false;
+    const response = await fetch("/api/auth/session", {cache: "no-store"});
+    if (!response.ok) return false;
+    const session = await response.json();
+    return typeof session.accessToken === "string" && session.accessToken.length > 100;
+})()"""
+
+
+async def cdp_command(ws_url, method, params=None):
+    """Issue a single CDP command to a local Chrome target."""
+    endpoint = urlsplit(ws_url)
+    if endpoint.scheme != "ws" or endpoint.hostname != "127.0.0.1":
+        raise ValueError("Unexpected Chrome debugger endpoint")
+    async with asyncio.timeout(8):
+        async with connect(ws_url) as websocket:
+            await websocket.send(json.dumps({"id": 1, "method": method, "params": params or {}}))
+            while True:
+                result = json.loads(await websocket.recv())
+                if result.get("id") == 1:
+                    return result.get("result", {})
+
+
+async def session_target(http, port, *, require_composer=False):
+    expression = SESSION_CHECK
+    if require_composer:
+        editor = ", ".join(selectors()["composer"].values())
+        expression = SESSION_CHECK.replace(
+            '    const response', f'    if (!{visible_editor(json.dumps(editor))}) return false;\n    const response',
+        )
+    async with http.get(f"http://127.0.0.1:{port}/json/list") as response:
+        pages = await response.json(content_type=None)
+    for page in pages:
+        if page.get("type") == "page" and urlsplit(page.get("url", "")).netloc == "chatgpt.com":
+            result = await cdp_command(page["webSocketDebuggerUrl"], "Runtime.evaluate", {
+                "expression": expression, "awaitPromise": True, "returnByValue": True,
+            })
+            if result.get("result", {}).get("value") is True:
+                return page
+    return None
+
+
+async def session_ready(http, port):
+    return await session_target(http, port) is not None
+
+
+async def stop_process(process):
+    if process.returncode is None:
+        try:
+            process.terminate()
+            await asyncio.wait_for(process.wait(), 5)
+        except ProcessLookupError:
+            pass
+        except TimeoutError:
+            process.kill()
+            await process.wait()
+
+
+async def start_xvnc(runtime_dir, password):
+    """Run a password-protected virtual X display inside Docker."""
+    display = ":99"
+    authority = runtime_dir / "Xauthority"
+    authority.touch(mode=0o600)
+    env = os.environ
+    env["DISPLAY"] = display
+    env["XAUTHORITY"] = str(authority)
+    auth = await asyncio.create_subprocess_exec(
+        "xauth", "add", display, ".", secrets.token_hex(16),
+    )
+    if await auth.wait():
+        raise RuntimeError("Could not configure X display authentication")
+    vnc_auth = runtime_dir / "vnc-auth"
+    with vnc_auth.open("wb") as target:
+        generator = await asyncio.create_subprocess_exec(
+            "tigervncpasswd", "-f", stdin=asyncio.subprocess.PIPE, stdout=target,
+        )
+        await generator.communicate(password.encode() + b"\n")
+    if generator.returncode:
+        raise RuntimeError("Could not configure VNC authentication")
+    return await asyncio.create_subprocess_exec(
+        "Xtigervnc", display, "-geometry", "1280x900", "-depth", "24",
+        "-nolisten", "tcp", "-localhost", "yes", "-rfbport", str(VNC_PORT),
+        "-SecurityTypes", "VncAuth", "-PasswordFile", str(vnc_auth), "-auth", str(authority),
+    )
+
+
+async def wait_for_xvnc(process):
+    async with asyncio.timeout(15):
+        while process.returncode is None:
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", VNC_PORT)
+                try:
+                    if (await asyncio.wait_for(reader.readexactly(12), 2)).startswith(b"RFB "):
+                        return
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+            except (OSError, EOFError, TimeoutError):
+                await asyncio.sleep(0.3)
+    raise RuntimeError("TigerVNC exited before the display was ready")
+
+
+async def run_login(*, keep_browser=False):
+    profile = Path(os.environ["W2A_USER_DATA_DIR"])
+    runtime_dir = Path(os.environ["RUNTIME_DIRECTORY"])
+    password_file = runtime_dir / "password"
+    profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+    debugger_file = profile / "DevToolsActivePort"
+    debugger_file.unlink(missing_ok=True)
+    password = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(8))
+    password_file.write_text(password + "\n")
+
+    config = Config.load()
+    web_host = os.getenv("W2A_LOGIN_WEB_HOST", "127.0.0.1")
+    processes = []
+    port = config.chrome.cdp_port if keep_browser else 0
+    home = "https://chatgpt.com/?model=auto" if keep_browser else "https://chatgpt.com/"
+    browser_path = None
+    try:
+        xvnc = os.getenv("W2A_LOGIN_XVNC") == "1"
+        if xvnc:
+            server = await start_xvnc(runtime_dir, password)
+            processes.append(server)
+            await wait_for_xvnc(server)
+        chrome = await asyncio.create_subprocess_exec(
+            config.chrome.chrome_path, f"--remote-debugging-port={port}",
+            f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
+            "--start-maximized", *config.chrome.extra_args, home,
+        )
+        processes.append(chrome)
+        if not xvnc:
+            processes.append(await asyncio.create_subprocess_exec(
+                "x11vnc", "-localhost", "-rfbport", str(VNC_PORT), "-passwdfile",
+                str(password_file), "-forever", "-shared", "-noremote",
+            ))
+        processes.append(await asyncio.create_subprocess_exec(
+            "websockify", "--web=/usr/share/novnc", f"{web_host}:{WEB_PORT}",
+            f"127.0.0.1:{VNC_PORT}",
+        ))
+
+        async with asyncio.timeout(None if keep_browser else LOGIN_TIMEOUT):
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as http:
+                while True:
+                    if any(process.returncode is not None for process in processes):
+                        raise RuntimeError("A browser login process exited before sign-in")
+                    try:
+                        if not keep_browser:
+                            port_text, browser_path = debugger_file.read_text().splitlines()[:2]
+                            port = int(port_text)
+                        target = await session_target(http, port, require_composer=keep_browser)
+                        if target:
+                            break
+                    except (FileNotFoundError, ValueError, TimeoutError, aiohttp.ClientError, WebSocketException):
+                        pass
+                    await asyncio.sleep(2)
+
+        if keep_browser:
+            print("ChatGPT ready. Attaching the API to the open browser tab.", flush=True)
+            processes.append(await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "chatgpt_web2api", "start", "--host", "0.0.0.0",
+                "--port", "8080", "--cdp-port", str(port),
+                env={**os.environ, "W2A_EXISTING_TARGET": target["id"], "W2A_TAB_MODE": "adopt",
+                     "W2A_HEADLESS": "0", "W2A_REQUIRE_API_KEY": "1"},
+            ))
+            waiters = [asyncio.create_task(process.wait()) for process in processes]
+            try:
+                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+                raise RuntimeError("A Web2API process exited")
+            finally:
+                for waiter in waiters:
+                    waiter.cancel()
+                await asyncio.gather(*waiters, return_exceptions=True)
+
+        # The standalone systemd login unit hands off a persisted profile.
+        try:
+            await cdp_command(f"ws://127.0.0.1:{port}{browser_path}", "Browser.close")
+        except ConnectionClosed:
+            pass
+        if await asyncio.wait_for(chrome.wait(), 20) != 0:
+            raise RuntimeError("Chrome failed to close cleanly after sign-in")
+        print("ChatGPT sign-in completed. Starting the API service.", flush=True)
+    finally:
+        for process in reversed(processes):
+            await stop_process(process)
+        password_file.unlink(missing_ok=True)
+        for name in ("Xauthority", "vnc-auth"):
+            (runtime_dir / name).unlink(missing_ok=True)
+
+
+async def main(*, keep_browser=False):
+    login = asyncio.create_task(run_login(keep_browser=keep_browser))
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, login.cancel)
+    try:
+        await login
+    except asyncio.CancelledError:
+        raise SystemExit(1) from None
+    except TimeoutError:
+        raise SystemExit("Browser sign-in timed out. Start the login service again.") from None
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

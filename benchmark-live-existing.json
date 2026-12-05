@@ -1,0 +1,16 @@
+[
+  {
+    "container": "web2api-v10-standalone",
+    "http": 200,
+    "seconds": 6.227,
+    "answer": "A Docker container is a lightweight, isolated environment that packages an application and its dependencies so it runs consistently across different systems.",
+    "finish_reason": "stop"
+  },
+  {
+    "container": "web2api-kestrel",
+    "http": 200,
+    "seconds": 10.397,
+    "answer": "A Docker container is a lightweight, isolated environment that packages an application and its dependencies so it runs consistently across different systems.",
+    "finish_reason": "stop"
+  }
+]

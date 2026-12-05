@@ -1,34 +1,46 @@
 # Kestrel
 
-**Kestrel is an independent, performance-focused evolution of web2api, built to compete with and eventually outperform Sam's V10.**
+**Kestrel is an independent performance-focused evolution of web2api, built to compete with and eventually outperform Sam's V10.**
 
-The goal is to build a better version than Sam's V10 while preserving the original engine, valid answers, and compatibility. This is a measurable engineering challenge, not a claim that Kestrel is already faster.
+## Live results (2026-12-05)
 
-## Verified baseline (2026-12-05)
-
-| Engine | End-to-end latency | HTTP | Result |
-| --- | ---: | --- | --- |
-| V10 | 6.227 s | 200 | Correct |
-| Kestrel 0.4.0 | 10.397 s | 200 | Same correct answer |
-
-**Current leader: V10** (4.170 seconds, ~67% faster relative to Kestrel's excess time over V10). These results are one request per engine, so they are not statistically conclusive.
+| Run | V10 | Kestrel | HTTP |
+| --- | ---: | ---: | --- |
+| Original (0.4.0) | 6.227 s | 10.397 s | Both 200 |
+| Follow-up (0.4.0) | 6.828 s | 12.217 s | Both 200 |
+| Warm deployment (0.4.4) | 5.874 s | 8.290 s | Both 200 |
 
 Prompt: `Explain what a Docker container is in one short sentence.`
 
-Kestrel 0.4.4 includes reliability/health and request validation changes; it has **not yet demonstrated a faster live response**.
+Kestrel 0.4.4 completed the request in 32.1% less time than the immediately preceding Kestrel 0.4.0 observation. V10 remains faster by 2.416 s in the latest pair. These are individual observations, not a statistically established speedup. The paired harness checks nonempty content and stop finish reason, not semantic equivalence unless an expected exact output is specified.
+
+## Configuration and deployment
+
+V10 had warm preparation enabled and 3 CPU cores / 2 GiB RAM. Kestrel 0.4.0 had warm preparation disabled and 2 CPU cores / 1.5 GiB RAM. Kestrel 0.4.4 retains the smaller resource limits, with the existing warm preparation enabled. Observed Kestrel navigation: 3.571 s -> 0.006 s; validation: 2.997 s -> 0.862 s; submission: 1.975 s -> 1.224 s. The latest CDP call count was 34 versus 80. The comparison combines version and configuration changes, so causal attribution requires further controlled trials. The initial upgrade failed due to the Chromium profile hostname lock; rollback restored service, and a second deployment preserving the original hostname succeeded without deleting the profile lock or session data. The old container is retained for rollback.
+
+## Source and build
+
+Kestrel 0.4.4 source, tests, and deployment files are imported from the server snapshot; 72 tracked files matched by Git blob hash (other paths were deliberately modified documentation, benchmark formatting, or a redundant empty marker). See `KESTREL.md` for design notes. The original standalone Dockerfile builds the runtime; `Dockerfile.kestrel` expects the existing V10 base image.
+
+```bash
+docker build -t kestrel:0.4.4 .
+python -m unittest discover -s tests -v
+```
+
+The full GitHub source snapshot was tested inside the existing 0.4.4 image in a network-isolated container: 53 passed, 1 skipped, 0 failed (54 total).
+
+## Paired benchmarking
+
+Set `BENCH_KEY_A` and `BENCH_KEY_B` in the local environment, then run `paired_benchmark.py --a URL_A --b URL_B --model MODEL --prompt 'PROMPT' --pairs 10 --output report.json`.
+
+The benchmark alternates order, reports success/failure counts and p50/p95 only for valid responses, and does not store keys or response content. Use `--expect PONG` for a deterministic output check. It measures full HTTP response latency, not internal model inference.
+
+Raw reports: `benchmark-live-existing.json`, `benchmark-round-current.json`, `benchmark-round-warm-044.json`.
 
 ## Engineering principles
 
-1. Keep the existing browser/CDP architecture and authenticated profile intact.
-2. Optimize only measured overhead: warm navigation, validation, message submission, and completion detection.
-3. Preserve security checks, request/response semantics, streaming, and answer correctness.
-4. Benchmark identical prompts over repeated runs, including warm and cold scenarios, reporting p50/p95, errors, and raw measurements.
-5. Never commit session data, browser profiles, cookies, or API keys. Never describe a fixture benchmark as a live model benchmark.
-
-## Target
-
-Beat V10's 6.227s baseline in reproducible A/B tests, then improve sustained latency and reliability. No invented measurements.
-
-## Source publishing
-
-This repository is being initialized. Runtime profile data must stay on the deployment server. Subsequent commits will include scrubbed source code, build instructions, tests, and reproducible benchmark reports.
+1. Preserve authentication, privacy and identity checks, valid response semantics, and streaming.
+2. Optimize only measured overhead.
+3. Compare equivalent configurations and repeat trials.
+4. Keep credentials, cookies, and runtime profiles off GitHub.
+5. Release changes only with reproducible tests and disclose failed attempts.

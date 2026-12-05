@@ -1,0 +1,25 @@
+[Unit]
+Description=ChatGPT-Web2API
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=chatgpt-web2api
+Group=chatgpt-web2api
+Environment=HOME=/var/lib/chatgpt-web2api
+Environment=W2A_REQUIRE_API_KEY=1
+EnvironmentFile=/etc/chatgpt-web2api.env
+StateDirectory=chatgpt-web2api
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/chatgpt-web2api
+UMask=0077
+ExecStart=/opt/chatgpt-web2api/venv/bin/chatgpt-web2api start --host 127.0.0.1 --port 8080 --cdp-port 9222 --user-data-dir /var/lib/chatgpt-web2api/chrome-profile --headless
+Restart=on-failure
+RestartSec=15s
+KillMode=mixed
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target
