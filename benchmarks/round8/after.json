@@ -1,0 +1,136 @@
+{
+  "samples": [
+    {
+      "engine": "V10",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 5.206,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 5.206,
+      "pair": 1,
+      "resources": {
+        "cpu_seconds": 8.841179,
+        "cpu_average_cores": 1.6983,
+        "throttled_seconds": 0.000194,
+        "memory_before_mib": 723.15,
+        "memory_after_mib": 819
+      }
+    },
+    {
+      "engine": "Kestrel",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 6.289,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 6.289,
+      "pair": 1,
+      "resources": {
+        "cpu_seconds": 9.638962,
+        "cpu_average_cores": 1.5327,
+        "throttled_seconds": 0.451538,
+        "memory_before_mib": 704.18,
+        "memory_after_mib": 845.72
+      }
+    },
+    {
+      "engine": "Kestrel",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 8.191,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 8.191,
+      "pair": 2,
+      "resources": {
+        "cpu_seconds": 14.227381,
+        "cpu_average_cores": 1.737,
+        "throttled_seconds": 2.693159,
+        "memory_before_mib": 845.72,
+        "memory_after_mib": 1001.73
+      }
+    },
+    {
+      "engine": "V10",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 4.612,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 4.612,
+      "pair": 2,
+      "resources": {
+        "cpu_seconds": 6.476605,
+        "cpu_average_cores": 1.4043,
+        "throttled_seconds": 0,
+        "memory_before_mib": 832.35,
+        "memory_after_mib": 860.04
+      }
+    },
+    {
+      "engine": "V10",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 6.244,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 6.244,
+      "pair": 3,
+      "resources": {
+        "cpu_seconds": 9.928282,
+        "cpu_average_cores": 1.5901,
+        "throttled_seconds": 0.014382,
+        "memory_before_mib": 859.79,
+        "memory_after_mib": 919.84
+      }
+    },
+    {
+      "engine": "Kestrel",
+      "ok": true,
+      "http": 200,
+      "headers_seconds": 5.577,
+      "finish_reason": "stop",
+      "response_chars": 4,
+      "seconds": 5.578,
+      "pair": 3,
+      "resources": {
+        "cpu_seconds": 8.280779,
+        "cpu_average_cores": 1.4845,
+        "throttled_seconds": 0.693109,
+        "memory_before_mib": 963.79,
+        "memory_after_mib": 988.65
+      }
+    }
+  ],
+  "summary": {
+    "V10": {
+      "n": 3,
+      "successful": 3,
+      "failed": 0,
+      "p50_seconds": 5.206,
+      "p95_seconds": 6.244
+    },
+    "Kestrel": {
+      "n": 3,
+      "successful": 3,
+      "failed": 0,
+      "p50_seconds": 6.289,
+      "p95_seconds": 8.191
+    }
+  },
+  "paired": {
+    "pairs_seen": 3,
+    "valid_pairs": 3,
+    "kestrel_wins": 1,
+    "v10_wins": 2,
+    "ties": 0,
+    "median_delta_seconds": 1.083,
+    "deltas_seconds": [
+      1.083,
+      3.579,
+      -0.666
+    ]
+  },
+  "resource_note": "cgroup totals including background tasks; memory is endpoint snapshots, not peak"
+}

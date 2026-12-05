@@ -1,0 +1,162 @@
+[
+  {
+    "total_ms": 7622.271,
+    "queue_ms": 0.184,
+    "mutation_lock_ms": 0.554,
+    "recovery_ms": 0.004,
+    "navigation_ms": 19.525,
+    "validation_ms": 729.39,
+    "submit_ms": 1974.11,
+    "send_baseline_ms": 23.241,
+    "listener_health_ms": 0.006,
+    "fallback_anchor_ms": 0.068,
+    "composer_total_ms": 454.967,
+    "composer_focus_ms": 17.889,
+    "composer_insert_ms": 392.35,
+    "composer_verify_ms": 44.524,
+    "send_button_ready_ms": 15.722,
+    "send_dispatch_ms": 1480.025,
+    "capture_scope_wait_ms": 635.874,
+    "button_to_identity_ms": 2115.181,
+    "identity_to_dispatch_end_ms": -635.156,
+    "identity_to_first_content_ms": 4256.295,
+    "ack_ms": 636.043,
+    "ttft_ms": 7616.562,
+    "generation_observed_ms": 0.004,
+    "completion_observed_ms": 4897.16,
+    "observer_wait_ms": 4255.042,
+    "observer_total_ms": 4255.372,
+    "post_ack_ms": 4255.408,
+    "finalization_ms": 5.705,
+    "cdp_calls": 48,
+    "status": "200",
+    "cdp_methods": {
+      "Runtime.evaluate": 35,
+      "Input.dispatchMouseEvent": 4,
+      "Input.dispatchKeyEvent": 8,
+      "Input.insertText": 1
+    },
+    "cdp_wire": {
+      "evaluate": {
+        "n": 35,
+        "total_ms": 3934.491,
+        "send_ms": 21.83,
+        "response_ms": 3905.917,
+        "resume_ms": 6.745,
+        "overlap_ms": 0
+      },
+      "mousePressed": {
+        "n": 2,
+        "total_ms": 276.615,
+        "send_ms": 0.717,
+        "response_ms": 275.772,
+        "resume_ms": 0.126,
+        "overlap_ms": 0
+      },
+      "mouseReleased": {
+        "n": 2,
+        "total_ms": 48.836,
+        "send_ms": 0.572,
+        "response_ms": 47.64,
+        "resume_ms": 0.623,
+        "overlap_ms": 0
+      },
+      "keyEvent": {
+        "n": 8,
+        "total_ms": 195.832,
+        "send_ms": 7.545,
+        "response_ms": 187.746,
+        "resume_ms": 0.541,
+        "overlap_ms": 0
+      },
+      "insertText": {
+        "n": 1,
+        "total_ms": 350.857,
+        "send_ms": 1.451,
+        "response_ms": 349.299,
+        "resume_ms": 0.106,
+        "overlap_ms": 0
+      }
+    }
+  },
+  {
+    "total_ms": 8724.601,
+    "queue_ms": 2558.182,
+    "mutation_lock_ms": 0.508,
+    "recovery_ms": 0.004,
+    "navigation_ms": 6.656,
+    "validation_ms": 888.094,
+    "submit_ms": 1406.603,
+    "send_baseline_ms": 6.397,
+    "listener_health_ms": 0.005,
+    "fallback_anchor_ms": 0.037,
+    "composer_total_ms": 316.699,
+    "composer_focus_ms": 39.67,
+    "composer_insert_ms": 243.874,
+    "composer_verify_ms": 32.743,
+    "send_button_ready_ms": 21.565,
+    "send_dispatch_ms": 1060.924,
+    "capture_scope_wait_ms": 0.102,
+    "button_to_identity_ms": 1050.833,
+    "identity_to_dispatch_end_ms": 10.091,
+    "identity_to_first_content_ms": 3872.135,
+    "ack_ms": 0.206,
+    "ttft_ms": 8723.317,
+    "generation_observed_ms": 0.003,
+    "completion_observed_ms": 3863.328,
+    "observer_wait_ms": 3861.8,
+    "observer_total_ms": 3861.838,
+    "post_ack_ms": 3861.838,
+    "finalization_ms": 1.282,
+    "cdp_calls": 35,
+    "status": "200",
+    "cdp_methods": {
+      "Runtime.evaluate": 22,
+      "Input.dispatchMouseEvent": 4,
+      "Input.dispatchKeyEvent": 8,
+      "Input.insertText": 1
+    },
+    "cdp_wire": {
+      "evaluate": {
+        "n": 22,
+        "total_ms": 5066.203,
+        "send_ms": 76.939,
+        "response_ms": 4985.493,
+        "resume_ms": 3.771,
+        "overlap_ms": 0
+      },
+      "mousePressed": {
+        "n": 2,
+        "total_ms": 243.152,
+        "send_ms": 0.648,
+        "response_ms": 242.307,
+        "resume_ms": 0.197,
+        "overlap_ms": 0
+      },
+      "mouseReleased": {
+        "n": 2,
+        "total_ms": 42.323,
+        "send_ms": 0.681,
+        "response_ms": 41.462,
+        "resume_ms": 0.179,
+        "overlap_ms": 0
+      },
+      "keyEvent": {
+        "n": 8,
+        "total_ms": 230.808,
+        "send_ms": 6.013,
+        "response_ms": 224.047,
+        "resume_ms": 0.748,
+        "overlap_ms": 0
+      },
+      "insertText": {
+        "n": 1,
+        "total_ms": 216.371,
+        "send_ms": 0.377,
+        "response_ms": 215.909,
+        "resume_ms": 0.085,
+        "overlap_ms": 0
+      }
+    }
+  }
+]

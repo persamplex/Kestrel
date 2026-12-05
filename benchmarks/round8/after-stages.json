@@ -1,0 +1,385 @@
+[
+  {
+    "total_ms": 6251.578,
+    "queue_ms": 0.107,
+    "mutation_lock_ms": 0.686,
+    "recovery_ms": 0.015,
+    "navigation_ms": 10.571,
+    "validation_ms": 646.272,
+    "submit_ms": 1495.832,
+    "send_baseline_ms": 20.762,
+    "listener_health_ms": 0.007,
+    "fallback_anchor_ms": 0.031,
+    "composer_total_ms": 521.011,
+    "composer_focus_ms": 13.557,
+    "composer_insert_ms": 377.39,
+    "composer_verify_ms": 129.794,
+    "send_button_ready_ms": 32.694,
+    "send_dispatch_ms": 921.226,
+    "capture_scope_wait_ms": 0.056,
+    "button_to_identity_ms": 913.095,
+    "identity_to_dispatch_end_ms": 8.131,
+    "identity_to_first_content_ms": 4102.593,
+    "ack_ms": 0.105,
+    "ttft_ms": 6250.4,
+    "generation_observed_ms": 0.004,
+    "completion_observed_ms": 4095.64,
+    "observer_wait_ms": 4094.326,
+    "observer_total_ms": 4094.356,
+    "post_ack_ms": 4094.357,
+    "finalization_ms": 1.174,
+    "cdp_calls": 33,
+    "status": "200",
+    "cdp_methods": {
+      "Runtime.evaluate": 20,
+      "Input.dispatchMouseEvent": 4,
+      "Input.dispatchKeyEvent": 8,
+      "Input.insertText": 1
+    },
+    "cdp_wire": {
+      "evaluate": {
+        "n": 20,
+        "total_ms": 4826.678,
+        "send_ms": 28.811,
+        "response_ms": 4796.274,
+        "resume_ms": 1.592,
+        "overlap_ms": 0
+      },
+      "mousePressed": {
+        "n": 2,
+        "total_ms": 284.832,
+        "send_ms": 0.539,
+        "response_ms": 284.132,
+        "resume_ms": 0.161,
+        "overlap_ms": 0
+      },
+      "mouseReleased": {
+        "n": 2,
+        "total_ms": 33.365,
+        "send_ms": 0.785,
+        "response_ms": 32.436,
+        "resume_ms": 0.144,
+        "overlap_ms": 0
+      },
+      "keyEvent": {
+        "n": 8,
+        "total_ms": 208.534,
+        "send_ms": 7.458,
+        "response_ms": 200.573,
+        "resume_ms": 0.503,
+        "overlap_ms": 0
+      },
+      "insertText": {
+        "n": 1,
+        "total_ms": 363.794,
+        "send_ms": 0.294,
+        "response_ms": 363.399,
+        "resume_ms": 0.101,
+        "overlap_ms": 0
+      }
+    }
+  },
+  {
+    "total_ms": 8144.398,
+    "queue_ms": 2121.715,
+    "mutation_lock_ms": 0.652,
+    "recovery_ms": 0.006,
+    "navigation_ms": 4.613,
+    "validation_ms": 721.82,
+    "submit_ms": 1453.254,
+    "send_baseline_ms": 67.368,
+    "listener_health_ms": 0.01,
+    "fallback_anchor_ms": 0.042,
+    "composer_total_ms": 227.501,
+    "composer_focus_ms": 13.13,
+    "composer_insert_ms": 187.766,
+    "composer_verify_ms": 26.346,
+    "send_button_ready_ms": 21.67,
+    "send_dispatch_ms": 1136.452,
+    "capture_scope_wait_ms": 0.207,
+    "button_to_identity_ms": 1133.617,
+    "identity_to_dispatch_end_ms": 2.835,
+    "identity_to_first_content_ms": 3842.023,
+    "ack_ms": 0.386,
+    "ttft_ms": 8143.224,
+    "generation_observed_ms": 0.004,
+    "completion_observed_ms": 3840.363,
+    "observer_wait_ms": 3838.737,
+    "observer_total_ms": 3838.769,
+    "post_ack_ms": 3838.802,
+    "finalization_ms": 1.17,
+    "cdp_calls": 32,
+    "status": "200",
+    "cdp_methods": {
+      "Runtime.evaluate": 19,
+      "Input.dispatchMouseEvent": 4,
+      "Input.dispatchKeyEvent": 8,
+      "Input.insertText": 1
+    },
+    "cdp_wire": {
+      "evaluate": {
+        "n": 19,
+        "total_ms": 5112.562,
+        "send_ms": 15.231,
+        "response_ms": 5095.787,
+        "resume_ms": 1.544,
+        "overlap_ms": 0
+      },
+      "mousePressed": {
+        "n": 2,
+        "total_ms": 201.549,
+        "send_ms": 0.589,
+        "response_ms": 200.801,
+        "resume_ms": 0.159,
+        "overlap_ms": 0
+      },
+      "mouseReleased": {
+        "n": 2,
+        "total_ms": 34.984,
+        "send_ms": 2.204,
+        "response_ms": 32.613,
+        "resume_ms": 0.166,
+        "overlap_ms": 0
+      },
+      "keyEvent": {
+        "n": 8,
+        "total_ms": 158.385,
+        "send_ms": 2.493,
+        "response_ms": 155.318,
+        "resume_ms": 0.574,
+        "overlap_ms": 0
+      },
+      "insertText": {
+        "n": 1,
+        "total_ms": 142.149,
+        "send_ms": 0.347,
+        "response_ms": 141.68,
+        "resume_ms": 0.122,
+        "overlap_ms": 0
+      }
+    }
+  },
+  {
+    "total_ms": 5546.276,
+    "queue_ms": 0.093,
+    "mutation_lock_ms": 0.746,
+    "recovery_ms": 0.004,
+    "navigation_ms": 8.702,
+    "validation_ms": 1415.429,
+    "submit_ms": 1436.303,
+    "send_baseline_ms": 3.884,
+    "listener_health_ms": 0.007,
+    "fallback_anchor_ms": 0.054,
+    "composer_total_ms": 289.808,
+    "composer_focus_ms": 17.614,
+    "composer_insert_ms": 238.923,
+    "composer_verify_ms": 33.035,
+    "send_button_ready_ms": 23.391,
+    "send_dispatch_ms": 1118.789,
+    "capture_scope_wait_ms": 0.231,
+    "button_to_identity_ms": 1114.828,
+    "identity_to_dispatch_end_ms": 3.96,
+    "identity_to_first_content_ms": 2685.174,
+    "ack_ms": 0.46,
+    "ttft_ms": 5544.784,
+    "generation_observed_ms": 0.004,
+    "completion_observed_ms": 2682.706,
+    "observer_wait_ms": 2680.645,
+    "observer_total_ms": 2680.679,
+    "post_ack_ms": 2680.753,
+    "finalization_ms": 1.489,
+    "cdp_calls": 34,
+    "status": "200",
+    "cdp_methods": {
+      "Runtime.evaluate": 21,
+      "Input.dispatchMouseEvent": 4,
+      "Input.dispatchKeyEvent": 8,
+      "Input.insertText": 1
+    },
+    "cdp_wire": {
+      "evaluate": {
+        "n": 21,
+        "total_ms": 3307.409,
+        "send_ms": 13.963,
+        "response_ms": 3291.263,
+        "resume_ms": 2.182,
+        "overlap_ms": 0
+      },
+      "mousePressed": {
+        "n": 2,
+        "total_ms": 257.246,
+        "send_ms": 0.563,
+        "response_ms": 256.54,
+        "resume_ms": 0.143,
+        "overlap_ms": 0
+      },
+      "mouseReleased": {
+        "n": 2,
+        "total_ms": 67.259,
+        "send_ms": 0.539,
+        "response_ms": 66.575,
+        "resume_ms": 0.144,
+        "overlap_ms": 0
+      },
+      "keyEvent": {
+        "n": 8,
+        "total_ms": 978.911,
+        "send_ms": 2.281,
+        "response_ms": 976.024,
+        "resume_ms": 0.606,
+        "overlap_ms": 0
+      },
+      "insertText": {
+        "n": 1,
+        "total_ms": 209.725,
+        "send_ms": 0.438,
+        "response_ms": 209.207,
+        "resume_ms": 0.08,
+        "overlap_ms": 0
+      }
+    }
+  },
+  {
+    "total_ms": 5752.814,
+    "queue_ms": 0.179,
+    "mutation_lock_ms": 0.778,
+    "recovery_ms": 0.007,
+    "navigation_ms": 4.869,
+    "validation_ms": 659.406,
+    "submit_ms": 2237.278,
+    "send_baseline_ms": 14.569,
+    "listener_health_ms": 0.003,
+    "fallback_anchor_ms": 0.032,
+    "composer_total_ms": 247.404,
+    "composer_focus_ms": 9.882,
+    "composer_insert_ms": 207.721,
+    "composer_verify_ms": 29.626,
+    "send_button_ready_ms": 22.276,
+    "send_dispatch_ms": 1952.94,
+    "capture_scope_wait_ms": 0.125,
+    "button_to_identity_ms": 1946.86,
+    "identity_to_dispatch_end_ms": 6.081,
+    "identity_to_first_content_ms": 2853.484,
+    "ack_ms": 0.297,
+    "ttft_ms": 5751.447,
+    "generation_observed_ms": 0.004,
+    "completion_observed_ms": 2848.77,
+    "observer_wait_ms": 2847.046,
+    "observer_total_ms": 2847.079,
+    "post_ack_ms": 2847.106,
+    "finalization_ms": 1.363,
+    "cdp_calls": 30,
+    "status": "200",
+    "cdp_methods": {
+      "Runtime.evaluate": 17,
+      "Input.dispatchMouseEvent": 4,
+      "Input.dispatchKeyEvent": 8,
+      "Input.insertText": 1
+    },
+    "cdp_wire": {
+      "evaluate": {
+        "n": 17,
+        "total_ms": 5040.055,
+        "send_ms": 12.52,
+        "response_ms": 5024.841,
+        "resume_ms": 2.694,
+        "overlap_ms": 0
+      },
+      "mousePressed": {
+        "n": 2,
+        "total_ms": 275.653,
+        "send_ms": 1.016,
+        "response_ms": 274.52,
+        "resume_ms": 0.117,
+        "overlap_ms": 0
+      },
+      "mouseReleased": {
+        "n": 2,
+        "total_ms": 65.697,
+        "send_ms": 0.53,
+        "response_ms": 65.02,
+        "resume_ms": 0.147,
+        "overlap_ms": 0
+      },
+      "keyEvent": {
+        "n": 8,
+        "total_ms": 166.429,
+        "send_ms": 7.121,
+        "response_ms": 158.94,
+        "resume_ms": 0.368,
+        "overlap_ms": 0
+      },
+      "insertText": {
+        "n": 1,
+        "total_ms": 194.107,
+        "send_ms": 0.285,
+        "response_ms": 192.797,
+        "resume_ms": 1.025,
+        "overlap_ms": 0
+      }
+    }
+  },
+  {
+    "total_ms": 4133.741,
+    "queue_ms": 1748.678,
+    "mutation_lock_ms": 0.524,
+    "recovery_ms": 0.004,
+    "navigation_ms": 15.92,
+    "validation_ms": 860.534,
+    "send_baseline_ms": 2.708,
+    "listener_health_ms": 0.007,
+    "fallback_anchor_ms": 0.203,
+    "composer_focus_ms": 9.015,
+    "composer_insert_ms": 170.892,
+    "cdp_calls": 43,
+    "status": "500",
+    "cdp_methods": {
+      "Runtime.evaluate": 28,
+      "Input.dispatchMouseEvent": 4,
+      "Input.dispatchKeyEvent": 10,
+      "Input.insertText": 1
+    },
+    "cdp_wire": {
+      "evaluate": {
+        "n": 28,
+        "total_ms": 519.84,
+        "send_ms": 14.004,
+        "response_ms": 503.648,
+        "resume_ms": 2.188,
+        "overlap_ms": 0
+      },
+      "mousePressed": {
+        "n": 2,
+        "total_ms": 227.231,
+        "send_ms": 0.68,
+        "response_ms": 224.912,
+        "resume_ms": 1.64,
+        "overlap_ms": 0
+      },
+      "mouseReleased": {
+        "n": 2,
+        "total_ms": 37.157,
+        "send_ms": 0.573,
+        "response_ms": 36.465,
+        "resume_ms": 0.118,
+        "overlap_ms": 0
+      },
+      "keyEvent": {
+        "n": 10,
+        "total_ms": 244.249,
+        "send_ms": 7.984,
+        "response_ms": 234.752,
+        "resume_ms": 1.513,
+        "overlap_ms": 0
+      },
+      "insertText": {
+        "n": 1,
+        "total_ms": 7.916,
+        "send_ms": 2.013,
+        "response_ms": 5.832,
+        "resume_ms": 0.071,
+        "overlap_ms": 0
+      }
+    }
+  }
+]
