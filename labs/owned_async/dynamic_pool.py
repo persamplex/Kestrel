@@ -5,15 +5,23 @@ from contextlib import asynccontextmanager
 
 class DynamicPool:
     def __init__(self,browser,*,capacity=12,idle_seconds=300,memory_ratio=lambda:0,
-                 high=.80,low=.65,clock=time.monotonic,poll=.1):
-        if capacity<2 or idle_seconds<=0 or not 0<low<high<1: raise ValueError("limits")
+                 high=.80,low=.65,clock=time.monotonic,poll=.1,warm_spares=1,prepare_delay=0):
+        if capacity<2 or idle_seconds<=0 or not 0<low<high<1 or not 1<=warm_spares<capacity or prepare_delay<0: raise ValueError("limits")
         self.browser=browser; self.capacity=capacity; self.idle_seconds=idle_seconds
         self.memory_ratio=memory_ratio; self.high=high; self.low=low; self.clock=clock; self.poll=poll
         self.cv=asyncio.Condition(); self.owners={}; self.last_used={}; self.leased=set()
-        self.spare=None; self.next_slot=0; self.worker=None; self.closed=False
+        self.spares=[]; self.warm_spares=warm_spares; self.prepare_delay=prepare_delay
+        self.last_activity=time.monotonic()-prepare_delay; self.waiters={}; self.next_slot=0; self.worker=None; self.closed=False
         self.pressure=False; self.evictions=0; self.created=0; self.hits=0; self.warm_hits=0
         self.peak_tabs=0; self.prepare_failures=0; self.cleanup_failures=0
         self.creating=False; self.retiring=set()
+    @property
+    def spare(self):
+        return self.spares[0] if self.spares else None
+    def _prepare_allowed(self):
+        demand=sum(s not in self.owners.values() for s in self.waiters)
+        return (not self.prepare_delay or demand>len(self.spares) or
+                (not self.leased and time.monotonic()-self.last_activity>=self.prepare_delay))
     def _pressure(self):
         ratio=self.memory_ratio()
         if ratio>=self.high: self.pressure=True
@@ -27,7 +35,7 @@ class DynamicPool:
         await self.start()
         async with asyncio.timeout(timeout):
             async with self.cv:
-                await self.cv.wait_for(lambda:self.closed or (self.spare is not None and not self.pressure))
+                await self.cv.wait_for(lambda:self.closed or (len(self.spares)>=min(self.warm_spares,self.capacity-len(self.owners)) and bool(self.spares) and not self.pressure))
                 if self.closed: raise RuntimeError("closed")
     async def _maintain(self):
         while True:
@@ -42,8 +50,8 @@ class DynamicPool:
                     self.retiring.add(expired)
                     action=("drop",expired)
                 elif self.pressure and self.spare is not None:
-                    action=("drop",self.spare); self.spare=None
-                elif not self.pressure and self.spare is None and len(self.owners)<self.capacity:
+                    action=("drop",self.spares.pop())
+                elif not self.pressure and len(self.spares)<self.warm_spares and len(self.owners)+len(self.spares)<self.capacity and self._prepare_allowed():
                     slot=self.next_slot; self.next_slot+=1; self.creating=True
                     action=("create",slot)
                 else:
@@ -53,18 +61,26 @@ class DynamicPool:
                     continue
             kind,slot=action
             if kind=="create":
+                created=False
                 try:
                     async with asyncio.timeout(12):
                         await self.browser.create(slot)
+                        created=True
                         await self.browser.prepare(slot)
                 except Exception:
                     self.prepare_failures+=1
-                    await self._drop(slot)
+                    if not created:
+                        # A create timeout may have allocated an unknown context. Stop admission.
+                        async with self.cv:
+                            self.closed=True
+                            self.cv.notify_all()
+                    else:
+                        await self._drop(slot)
                     await asyncio.sleep(.2)
                 else:
                     async with self.cv:
                         self._pressure()
-                        self.created+=1; self.spare=slot
+                        self.created+=1; self.spares.append(slot)
                         self.peak_tabs=max(self.peak_tabs,len(self.browser.tabs))
                 finally:
                     async with self.cv:
@@ -89,20 +105,27 @@ class DynamicPool:
         await self.start()
         async with asyncio.timeout(timeout):
             async with self.cv:
-                while True:
-                    if self.closed: raise RuntimeError("closed")
-                    self._pressure()
-                    match=next((s for s,o in self.owners.items() if o==session),None)
-                    if match is not None:
-                        if match not in self.leased and match not in self.retiring:
-                            if self.clock()-self.last_used[match]<self.idle_seconds:
-                                self.leased.add(match); self.hits+=1; return match
-                            self.cv.notify_all()
-                    elif not self.pressure and self.spare is not None:
-                        slot=self.spare; self.spare=None
-                        self.owners[slot]=session; self.leased.add(slot); self.warm_hits+=1
-                        self.cv.notify_all(); return slot
-                    await self.cv.wait()
+                self.waiters[session]=self.waiters.get(session,0)+1
+                self.cv.notify_all()
+                try:
+                    while True:
+                        if self.closed: raise RuntimeError("closed")
+                        self._pressure()
+                        match=next((s for s,o in self.owners.items() if o==session),None)
+                        if match is not None:
+                            if match not in self.leased and match not in self.retiring:
+                                if self.clock()-self.last_used[match]<self.idle_seconds:
+                                    self.leased.add(match); self.hits+=1; self.last_activity=time.monotonic(); return match
+                                self.cv.notify_all()
+                        elif not self.pressure and self.spare is not None:
+                            slot=self.spares.pop(0)
+                            self.owners[slot]=session; self.leased.add(slot); self.warm_hits+=1
+                            self.last_activity=time.monotonic(); self.cv.notify_all(); return slot
+                        await self.cv.wait()
+                finally:
+                    self.waiters[session]-=1
+                    if not self.waiters[session]: del self.waiters[session]
+                    self.cv.notify_all()
     @asynccontextmanager
     async def lease(self,*,session,timeout=30):
         slot=await self.acquire(session,timeout)
@@ -113,7 +136,7 @@ class DynamicPool:
         finally:
             async with self.cv:
                 if not failed:
-                    self.leased.remove(slot); self.last_used[slot]=self.clock(); self.cv.notify_all()
+                    self.leased.remove(slot); self.last_used[slot]=self.clock(); self.last_activity=time.monotonic(); self.cv.notify_all()
             if failed:
                 # Keep owner reserved while destroying ambiguous state.
                 await self._drop(slot)

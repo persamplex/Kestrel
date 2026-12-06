@@ -43,12 +43,13 @@ class Job:
     started: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
     task: object = None
     metrics: dict = dataclasses.field(default_factory=dict)
+    timeouts: dict = dataclasses.field(default_factory=dict)
 
     async def stage(self, name, timeout, fn):
         self.phase = name
         t = clock()
         try:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(self.timeouts.get(name,timeout)):
                 return await fn()
         except TimeoutError:
             raise StageTimeout(name) from None
@@ -79,6 +80,9 @@ class Dispatcher:
                 "session_id":hmac.new(self.salt,job.session.encode(),hashlib.sha256).hexdigest()[:16],
                 "queue_wait_ms":None,"lock_acquisition_ms":None,"navigation_ms":None,
                 "cdp_latency_ms":None,"time_to_first_content_ms":None,
+                "pool_acquisition_ms":None,"validation_ms":None,"submission_ms":None,
+                "streaming_ttft_ms":None,"active_tabs":None,"warm_spares":None,
+                "warm_preparing":None,"memory_pressure":None,
                 "total_response_ms":round((clock()-job.created)*1000,3),
                 "failure_phase":job.phase if failure else None,
                 "exception_type":type(failure).__name__ if failure else None,
@@ -91,7 +95,9 @@ class Dispatcher:
         job = Job(session,run,asyncio.get_running_loop().create_future())
         async with self.condition:
             if self.closed or len(self.pending)>=self.queue_limit:
-                raise Busy("queue full or closed")
+                exc=Busy("queue full or closed")
+                self._record(job,failure=exc)
+                raise exc
             self.pending.append(job)
             self.condition.notify_all()
         try:
@@ -136,10 +142,12 @@ class Dispatcher:
                 if not job.future.done(): job.future.set_exception(exc)
             finally:
                 if job.status == "submitting": job.status = "unknown"
-                self._record(job,worker,failure)
-                async with self.condition:
-                    self.active.remove(job.session)
-                    self.condition.notify_all()
+                try:
+                    self._record(job,worker,failure)
+                finally:
+                    async with self.condition:
+                        self.active.remove(job.session)
+                        self.condition.notify_all()
 
     async def __aexit__(self,*args):
         async with self.condition:

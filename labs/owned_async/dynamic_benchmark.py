@@ -16,14 +16,14 @@ window.done=new Promise(r=>setTimeout(()=>{document.querySelector('#result').tex
 def pct(x,p):
     return round(sorted(x)[max(0,math.ceil(p*len(x))-1)],2) if x else None
 
-async def scenario(n):
+async def scenario(n, warm_spares=1, prepare_delay=0):
     key=secrets.token_urlsafe(32)
     samples=[]; stop=asyncio.Event()
     with tempfile.TemporaryDirectory() as d:
         path=Path(d); (path/"fixture.html").write_text(HTML)
         browser=LocalBrowser(path)
         await browser.start()
-        pool=DynamicPool(browser,capacity=12,idle_seconds=300,memory_ratio=memory_ratio)
+        pool=DynamicPool(browser,capacity=12,idle_seconds=300,memory_ratio=memory_ratio,warm_spares=warm_spares,prepare_delay=prepare_delay)
         await pool.wait_ready()
         async def sample():
             while not stop.is_set():
@@ -103,7 +103,7 @@ async def scenario(n):
             stop.set(); await monitor
             await browser.stop()
         after=resources()
-        return {**pool_snapshot,"concurrency":n,"waves":waves,"navigations":browser.navigations,"evictions":pool.evictions,
+        return {**pool_snapshot,"concurrency":n,"warm_spares":warm_spares,"prepare_delay":prepare_delay,"waves":waves,"navigations":browser.navigations,"evictions":pool.evictions,
           "peak_mib":round(max([s["ram_bytes"] or 0 for s in samples]+[before["ram_bytes"] or 0])/1048576,1),
           "cpu_seconds":round((after["cpu_usage_usec"]-before["cpu_usage_usec"])/1e6,3)}
 

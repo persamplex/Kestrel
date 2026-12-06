@@ -1,5 +1,9 @@
 # Kestrel
 
+## 0.4.24 owned fixture candidate (2026-12-06)
+
+Source-only, unvalidated, not deployed. New isolated Chromium fixture service; no external model or provider integration. Operational 0.4.19-lab and V10 are unchanged. See [release and deployment notes](labs/owned_async/RELEASE-0424.md) and [changelog](CHANGELOG.md). Historical results below do not describe 0.4.24.
+
 **Kestrel is an independent performance-focused evolution of web2api, built to compete with and eventually outperform Sam's V10.**
 
 ## Current Status — v0.4.17

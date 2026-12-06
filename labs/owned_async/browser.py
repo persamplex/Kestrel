@@ -42,7 +42,7 @@ class LocalBrowser:
         finally:
             self.cdp.events.pop(sid,None)
             await self.cdp.cmd("Target.detachFromTarget",{"sessionId":sid},timeout=3)
-    async def work(self,tid,job):
+    async def work(self,tid,job,emit=None):
         # All URLs and scripts are constant and owned by this harness.
         url=(self.path/"fixture.html").as_uri()
         sid=(await job.stage("attach",5,lambda:self.cdp.cmd("Target.attachToTarget",{"targetId":tid,"flatten":True})))["sessionId"]
@@ -63,18 +63,28 @@ class LocalBrowser:
                 if "loaderId" in r:
                     while (await q.get()).get("method")!="Page.loadEventFired": pass
                 self.navigations+=1
-            if not await evaluate("!!document.querySelector('#ready')"): raise RuntimeError("fixture not ready")
+        async def validate():
+            if await evaluate("location.href")!=url or not await evaluate("!!document.querySelector('#ready')"):
+                raise RuntimeError("fixture not ready")
         try:
             await job.stage("navigation",10,navigate)
+            await job.stage("validation",3,validate)
             job.status="submitting"
             # One mutation only. A timeout is ambiguous and never replayed.
             await job.stage("submission",3,lambda:evaluate("window.fixtureStart(); true"))
             job.status="submitted"
-            await job.stage("first_content",3,lambda:evaluate("window.first",True))
+            first=await job.stage("first_content",3,lambda:evaluate("window.first",True))
             job.first()
+            if emit is not None:
+                if not isinstance(first,str) or not first or not "fixture-ok".startswith(first):
+                    raise RuntimeError("invalid fixture prefix")
+                await emit(first)
             result=await job.stage("completion",5,lambda:evaluate("window.done",True))
             if result!="fixture-ok": raise RuntimeError("fixture result mismatch")
             job.status="completed"
+            if emit is not None:
+                if not result.startswith(first): raise RuntimeError("fixture prefix changed")
+                if result[len(first):]: await emit(result[len(first):])
             return result
         finally:
             self.cdp.events.pop(sid,None)
