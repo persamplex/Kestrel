@@ -2,21 +2,18 @@
 
 **Kestrel is an independent performance-focused evolution of web2api, built to compete with and eventually outperform Sam's V10.**
 
-## Current Status — v0.4.17
+## Current Status — v0.4.19-lab (2026-12-06)
 
-- 104 automated tests passed, 1 skipped.
-- 32 local Chromium checks passed.
-- Improved active conversation detection.
-- Improved draft-aware navigation and conversation reuse.
-- Five-minute conversation keep-alive.
+- The deployed browser-based 0.4.19-lab runtime is healthy; Chromium and CDP are connected.
+- A live independent request returned HTTP 200 in 35.388 s. Observed navigation: 25.424 s; submission: 2.079 s; response observation: 7.271 s; first observed content: 35.003 s.
+- The separate 0.4.23 local-Qwen experiment was stopped because it is not the browser runtime. Its latency is not comparable.
+- V10 remains unchanged.
+- The server source and GitHub main source are not yet reconciled. This status update does not claim that main builds the deployed 0.4.19 runtime.
+- The global request lock, full navigation fallback, and queue timeouts remain unresolved. The isolated 0.4.22 fixture is not deployed.
 
-### Known Issues
+### Target lifecycle for authorized browser integrations
 
-Live API validation for v0.4.17 remains unverified because the test tool call was blocked by safety checks.
-
-Unnecessary page reloads may still introduce significant latency. Multi-tab management and fully incremental streaming remain unimplemented.
-
-No performance improvement is claimed until live benchmarks are successfully completed.
+Each independent conversation owns a separate page; follow-ups reuse that conversation's page while it is valid. Idle lifetime is 300 seconds after the last completed request, with active requests protected from eviction. Test isolated asynchronous dispatch, per-session locking, cancellation, bounded resource usage, and warm preparation against an owned fixture before deployment. Keep authentication, privacy, rate limits, and ownership checks intact. No speedup is claimed without comparable measured results.
 
 ## Live results (2026-12-05)
 
