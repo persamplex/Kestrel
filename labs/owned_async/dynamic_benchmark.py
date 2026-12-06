@@ -4,6 +4,7 @@ from pathlib import Path
 from aiohttp import web, ClientSession, ClientTimeout
 from labs.owned_async.engine import Dispatcher, Busy, StageTimeout, resources
 from labs.owned_async.dynamic_pool import DynamicPool
+from labs.owned_async.idempotency import Registry, Conflict, RegistryFull
 from labs.owned_async.memory_budget import memory_ratio
 from labs.owned_async.browser import LocalBrowser
 
@@ -33,6 +34,7 @@ async def scenario(n):
         runner=None
         try:
             async with Dispatcher(workers=2,queue_limit=10,queue_timeout=30) as engine:
+                registry=Registry()
                 async def handler(req):
                     import hmac
                     if not hmac.compare_digest(req.headers.get("Authorization",""),"Bearer "+key):
@@ -41,6 +43,12 @@ async def scenario(n):
                     session=payload.get("session")
                     if not isinstance(session,str) or not session.isdecimal() or len(session)>3:
                         return web.Response(status=400)
+                    rid=payload.get("request_id")
+                    if not isinstance(rid,str) or not 1<=len(rid)<=128:
+                        return web.Response(status=400)
+                    try: reservation=registry.reserve("fixture-principal",session,rid)
+                    except Conflict: return web.Response(status=409)
+                    except RegistryFull: return web.Response(status=429)
                     async def run(job):
                         job.phase="pool"
                         t=time.monotonic()
@@ -53,6 +61,7 @@ async def scenario(n):
                     except Busy: return web.Response(status=429)
                     except (TimeoutError,StageTimeout): return web.Response(status=504)
                     except Exception: return web.Response(status=500)
+                    finally: registry.finish(reservation)
                 app=web.Application(client_max_size=1024)
                 app.router.add_post("/fixture",handler)
                 runner=web.AppRunner(app,access_log=None,handler_cancellation=True)
@@ -63,10 +72,12 @@ async def scenario(n):
                 async with ClientSession(timeout=ClientTimeout(total=50)) as client:
                     url=f"http://127.0.0.1:{port}/fixture"
                     async with client.post(url,json={"session":"0"}) as r: assert r.status==401
+                    last_ids={}
                     async def request(i):
+                        last_ids[i]=secrets.token_hex(16)
                         t=time.monotonic()
                         try:
-                            async with client.post(url,json={"session":str(i)},headers={"Authorization":"Bearer "+key}) as r:
+                            async with client.post(url,json={"session":str(i),"request_id":last_ids[i]},headers={"Authorization":"Bearer "+key}) as r:
                                 if r.status!=200: return {"error":str(r.status)}
                                 obj=await r.json()
                                 if obj["result"]!="fixture-ok": return {"error":"bad result"}
@@ -80,8 +91,11 @@ async def scenario(n):
                           "errors":[r["error"] for r in rows if "error" in r],
                           "p50_ms":pct([r["total"] for r in ok],.5),"p95_ms":pct([r["total"] for r in ok],.95),
                           "first_p50_ms":pct([r["first"] for r in ok],.5),"first_p95_ms":pct([r["first"] for r in ok],.95)})
+                    async with client.post(url,json={"session":"0","request_id":last_ids[0]},headers={"Authorization":"Bearer "+key}) as r:
+                        duplicate_http=r.status
+                        assert duplicate_http==409
                 await pool.wait_ready()
-                pool_snapshot=dict(retained=len(pool.owners),spare=pool.spare is not None,peak_tabs=pool.peak_tabs,session_hits=pool.hits,warm_hits=pool.warm_hits,evictions_before_shutdown=pool.evictions,prepare_failures=pool.prepare_failures)
+                pool_snapshot=dict(duplicate_http=duplicate_http,retained=len(pool.owners),spare=pool.spare is not None,peak_tabs=pool.peak_tabs,session_hits=pool.hits,warm_hits=pool.warm_hits,evictions_before_shutdown=pool.evictions,prepare_failures=pool.prepare_failures)
                 await runner.cleanup(); runner=None
         finally:
             if runner: await runner.cleanup()

@@ -1,0 +1,3 @@
+# Operational validation — 2026-12-06
+
+Existing 0.4.19-lab: running, healthy; 2 CPU / 1536 MiB limit; snapshot 792.5 MiB and 6.36% CPU. V10 unchanged. Production API has a global request lock; fixture DynamicPool is not wired into the production HTTP path. No operational integration or candidate container deployed. No actual model call was made in this round; no supported API credentials found in SSH environment. The automated consumer-web-output route is not a supported API. No claims for model latency, concurrency isolation, live TTL, or throughput. Prior fixture results retained separately in REPORT-0422.md. Direct Git push from host failed: could not read Username for https://github.com (terminal prompts disabled).

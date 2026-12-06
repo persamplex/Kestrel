@@ -56,3 +56,28 @@ class DynamicTests(unittest.IsolatedAsyncioTestCase):
             async with self.p.lease(session="a") as (s,t): raise ValueError()
         self.assertNotIn(s,self.b.tabs)
         async with self.p.lease(session="a") as (s2,t2): self.assertNotEqual(s,s2)
+    async def test_expired_cannot_be_reacquired_before_cleanup(self):
+        async with self.p.lease(session="a") as (old,t): pass
+        await self.p.wait_ready()
+        started=asyncio.Event(); finish=asyncio.Event()
+        drop=self.b.drop
+        async def slow_drop(s):
+            if s==old:
+                started.set()
+                await finish.wait()
+            await drop(s)
+        self.b.drop=slow_drop
+        self.now=301
+        task=asyncio.create_task(self.p.acquire("a",2))
+        try:
+            await asyncio.wait_for(started.wait(),1)
+            await asyncio.sleep(.03)
+            self.assertFalse(task.done())
+        finally:
+            finish.set()
+        new=await task
+        self.assertNotEqual(old,new)
+        async with self.p.cv:
+            self.p.leased.remove(new)
+            self.p.last_used[new]=self.now
+            self.p.cv.notify_all()
