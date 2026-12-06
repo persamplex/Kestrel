@@ -1,0 +1,307 @@
+--- a/chatgpt_web2api/cdp_transport.py
++++ b/chatgpt_web2api/cdp_transport.py
+@@ -110,9 +110,12 @@
+         """
+         d = self._driver
+         frames = 0
++        ws = d._ws
+         try:
+             while True:
+-                raw = await d._ws.recv()
++                raw = await ws.recv()
++                if d._ws is not ws:
++                    return
+                 frames += 1
+                 if frames % 64 == 0:
+                     await asyncio.sleep(0)
+@@ -152,9 +155,11 @@
+             # Socket closed or errored — fail all pending callers so they
+             # don't hang waiting for a response that will never arrive.
+             logger.warning("CDP reader loop ended: %s", e)
+-            for mid, fut in list(d._pending.items()):
+-                if not fut.done():
+-                    fut.set_exception(e)
++            if d._ws is ws:
++                for mid, fut in list(d._pending.items()):
++                    d._pending.pop(mid, None)
++                    if not fut.done():
++                        fut.set_exception(e)
+ 
+     async def _cdp(
+         self, method: str, params: dict = None, timeout: float = 15, _retry: bool = True
+@@ -198,7 +203,7 @@
+             if not fut.done():
+                 fut.cancel()
+             if not isinstance(e,Exception):raise
+-            if _retry and self._should_reconnect(e):
++            if _retry and method in {"Browser.getVersion", "Page.getFrameTree", "Target.getTargets"} and self._should_reconnect(e):
+                 logger.warning("CDP send failed (%s); reconnecting and retrying once", e)
+                 await d.reconnect()
+                 return await self._cdp(method, params, timeout, _retry=False)
+--- a/chatgpt_web2api/cdp_driver.py
++++ b/chatgpt_web2api/cdp_driver.py
+@@ -388,6 +388,8 @@
+         # CDP response routing (#7): id-keyed futures + background reader
+         self._pending: dict[int, asyncio.Future] = {}
+         self._reader_task: asyncio.Task | None = None
++        self._reconnect_lock = asyncio.Lock()
++        self._reconnect_generation = 0
+         # A2: unsolicited CDP event dispatch table. The reader loop consults
+         # this for events without an id (Network.requestWillBeSent, etc.).
+         # Handlers must be fast and non-blocking — the reader loop is the sole
+@@ -511,7 +513,7 @@
+         ws_url = None
+         if self._target_id:
+             # Reuse the tab we already attached to on a prior connect attempt.
+-            ws_url = self._find_owned_tab_ws()
++            ws_url = await asyncio.to_thread(self._find_owned_tab_ws)
+             if ws_url:
+                 logger.info("Reusing tab: %s", self._target_id)
+         if not ws_url and self._existing_target:
+@@ -531,7 +533,7 @@
+                     if reclaimed:
+                         self._target_id = reclaimed
+                         self._owns_target = True
+-                        ws_url = self._find_owned_tab_ws()
++                        ws_url = await asyncio.to_thread(self._find_owned_tab_ws)
+                         if ws_url:
+                             logger.info(
+                                 "Reclaimed owned tab from registry: %s (instance %s)",
+@@ -701,33 +703,34 @@
+             status["registry"] = self._tab_registry.status()
+         return status
+ 
+-    async def reconnect(self) -> None:
+-        """Reconnect after a socket drop (#4).
+-
+-        Re-discovers the page websocket URL (Chrome may have restarted with a
+-        different one), re-opens the connection, and restarts the background
+-        reader. Resets stale state (#18): _current_conv_id and _current_model
+-        are cleared because a socket death almost certainly means the page
+-        navigated or the tab was closed — the old conversation/model context
+-        is no longer valid.
+-
+-        Backoff: 3 attempts at 2s/5s/10s before giving up.
+-        """
+-        # Stop the old reader if it's still running
+-        if self._reader_task and not self._reader_task.done():
+-            self._reader_task.cancel()
+-            try:
+-                await asyncio.wait_for(self._reader_task, timeout=2)
+-            except (TimeoutError, asyncio.CancelledError):
+-                pass
+-        self._reader_task = None
+-        # Close the dead socket if present
+-        if self._ws:
++    async def _discard_transport(self) -> None:
++        """Stop the old reader and resolve every in-flight command without replay."""
++        reader, self._reader_task = self._reader_task, None
++        ws, self._ws = self._ws, None
++        for mid, future in list(self._pending.items()):
++            self._pending.pop(mid, None)
++            if not future.done():
++                future.set_exception(ConnectionError("CDP transport replaced; command outcome unknown"))
++        if reader and not reader.done():
++            reader.cancel()
++            await asyncio.gather(reader, return_exceptions=True)
++        if ws is not None:
+             try:
+-                await self._ws.close()
++                await asyncio.wait_for(ws.close(), timeout=3)
+             except Exception:
+                 pass
+-            self._ws = None
++
++    async def reconnect(self) -> None:
++        """Single-flight reconnect; retain all existing auth/target guards."""
++        generation = self._reconnect_generation
++        async with self._reconnect_lock:
++            if self._reconnect_generation != generation and self.is_connected:
++                return
++            await self._reconnect_impl()
++            self._reconnect_generation += 1
++
++    async def _reconnect_impl(self) -> None:
++        await self._discard_transport()
+         # Clear stale state (#18) — the page we reconnect to may be different
+         self._current_conv_id = None
+         # PR4: capture the pre-reconnect target so we can detect a target change
+@@ -744,7 +747,7 @@
+                 # _target_id (both modes), then honor tab_mode for the
+                 # create-vs-adopt decision.
+                 if self._target_id:
+-                    ws_url = self._find_owned_tab_ws()
++                    ws_url = await asyncio.to_thread(self._find_owned_tab_ws)
+                     if ws_url:
+                         logger.info("Re-finding tab: %s", self._target_id)
+                 if not ws_url and self.tab_mode == "adopt":
+@@ -819,8 +822,13 @@
+             except OwnedTabRequiredError:
+                 # Never let the parallel-mode fail-closed signal be swallowed by
+                 # the reconnect retry loop / CDPReconnectError wrapping below.
++                await self._discard_transport()
++                raise
++            except asyncio.CancelledError:
++                await self._discard_transport()
+                 raise
+             except Exception as e:
++                await self._discard_transport()
+                 # Transient WS/auth/CDP errors still retry (parallel mode does
+                 # NOT change retry policy for same-target reconnect failures —
+                 # only ownership-invariant violations raise OwnedTabRequiredError
+@@ -2238,7 +2246,8 @@
+ 
+     @property
+     def is_connected(self) -> bool:
+-        return self._ws is not None and self._ws.state.name == "OPEN"
++        return (self._ws is not None and self._ws.state.name == "OPEN"
++                and self._reader_task is not None and not self._reader_task.done())
+ 
+     # PR3/5: read-only owned-target state for the lock resolver + observability.
+     # Backs ``has_owned_target``, which the resolver uses to decide per-target
+--- a/chatgpt_web2api/__init__.py
++++ b/chatgpt_web2api/__init__.py
+@@ -1,3 +1,3 @@
+ """ChatGPT-Web2API — OpenAI-compatible proxy through ChatGPT web via CDP."""
+ 
+-__version__ = "0.4.17"
++__version__ = "0.4.19"
+--- a/Dockerfile.kestrel
++++ b/Dockerfile.kestrel
+@@ -4,5 +4,5 @@
+ COPY chatgpt_web2api /app/chatgpt_web2api
+ COPY pyproject.toml README.md /app/
+ ENV PYTHONPATH=/app KESTREL_MAX_INFLIGHT=8 KESTREL_QUEUE_SECONDS=30
+-LABEL org.opencontainers.image.title="Web2API Kestrel" org.opencontainers.image.version="0.4.17"
++LABEL org.opencontainers.image.title="Web2API Kestrel" org.opencontainers.image.version="0.4.19-lab"
+ USER web2api
+--- /dev/null
++++ b/tests/test_cdp_lifecycle.py
+@@ -0,0 +1,68 @@
++import asyncio
++import unittest
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++from chatgpt_web2api.cdp_driver import CDPDriver
++from chatgpt_web2api.cdp_transport import CDPTransport
++
++class Lifecycle(unittest.IsolatedAsyncioTestCase):
++    async def test_old_reader_cannot_consume_new_socket(self):
++        old=SimpleNamespace(recv=AsyncMock(side_effect=ConnectionError("old socket")))
++        new=SimpleNamespace(recv=AsyncMock())
++        fut=asyncio.get_running_loop().create_future()
++        async def receive():
++            d._ws=new
++            raise ConnectionError("old socket")
++        old.recv=receive
++        d=SimpleNamespace(_ws=old,_pending={1:fut})
++        await CDPTransport(d)._reader_loop()
++        self.assertFalse(fut.done())
++        self.assertEqual(d._pending,{1:fut})
++        new.recv.assert_not_awaited()
++        fut.cancel()
++    async def test_reader_failure_resolves_pending(self):
++        fut=asyncio.get_running_loop().create_future()
++        d=SimpleNamespace(_ws=SimpleNamespace(recv=AsyncMock(side_effect=ConnectionError("lost"))),_pending={1:fut})
++        await CDPTransport(d)._reader_loop()
++        with self.assertRaises(ConnectionError): await fut
++        self.assertEqual(d._pending,{})
++    async def test_discard_resolves_pending_and_stops_reader(self):
++        fut=asyncio.get_running_loop().create_future()
++        reader=asyncio.create_task(asyncio.sleep(100))
++        ws=SimpleNamespace(close=AsyncMock())
++        d=SimpleNamespace(_ws=ws,_reader_task=reader,_pending={1:fut})
++        await CDPDriver._discard_transport(d)
++        with self.assertRaises(ConnectionError): await fut
++        self.assertTrue(reader.done())
++        self.assertIsNone(d._ws)
++        self.assertEqual(d._pending,{})
++        ws.close.assert_awaited_once()
++    async def test_single_flight_reconnect(self):
++        d=SimpleNamespace(_reconnect_generation=0,_reconnect_lock=asyncio.Lock(),is_connected=True)
++        started=asyncio.Event()
++        async def recover():
++            started.set()
++            await asyncio.sleep(.05)
++        d._reconnect_impl=AsyncMock(side_effect=recover)
++        first=asyncio.create_task(CDPDriver.reconnect(d))
++        await started.wait()
++        await asyncio.gather(first,*(CDPDriver.reconnect(d) for _ in range(10)))
++        d._reconnect_impl.assert_awaited_once()
++    async def test_timeout_not_disconnect(self):
++        d=SimpleNamespace(_msg_id=0,_pending={},_ws=SimpleNamespace(send=AsyncMock()),reconnect=AsyncMock())
++        with self.assertRaisesRegex(TimeoutError,"CDP timeout"):
++            await CDPTransport(d)._cdp("Page.navigate",timeout=.01)
++        self.assertEqual(d._pending,{})
++        d.reconnect.assert_not_awaited()
++    async def test_mutation_not_replayed(self):
++        d=SimpleNamespace(_msg_id=0,_pending={},_ws=SimpleNamespace(send=AsyncMock(side_effect=ConnectionError("connection closed"))),reconnect=AsyncMock())
++        with self.assertRaises(ConnectionError):
++            await CDPTransport(d)._cdp("Input.dispatchMouseEvent")
++        d.reconnect.assert_not_awaited()
++        self.assertEqual(d._pending,{})
++    async def test_open_socket_dead_reader_not_connected(self):
++        reader=asyncio.create_task(asyncio.sleep(0))
++        await reader
++        d=SimpleNamespace(_ws=SimpleNamespace(state=SimpleNamespace(name="OPEN")),_reader_task=reader)
++        self.assertFalse(CDPDriver.is_connected.fget(d))
++if __name__=="__main__":unittest.main()
+--- /dev/null
++++ b/tests/local_cdp_faults.py
+@@ -0,0 +1,56 @@
++"""Actual loopback WebSocket fault injection; no external service or account."""
++import asyncio,json,time
++from types import SimpleNamespace
++import websockets
++from chatgpt_web2api.cdp_transport import CDPTransport
++from chatgpt_web2api.cdp_driver import CDPDriver
++
++async def main():
++    async def endpoint(ws):
++        async for raw in ws:
++            msg=json.loads(raw)
++            if msg["method"]=="Fixture.close":
++                await ws.close(code=1011,reason="injected fault")
++            elif msg["method"]=="Fixture.stall":
++                continue
++            else:
++                await ws.send(json.dumps(dict(id=msg["id"],result={"echo":msg["params"]["value"]})))
++    async with websockets.serve(endpoint,"127.0.0.1",0) as server:
++        port=server.sockets[0].getsockname()[1]
++        d=SimpleNamespace(_ws=None,_pending={},_msg_id=0,_reader_task=None,_cdp_event_handlers={})
++        transport=CDPTransport(d)
++        async def attach():
++            d._ws=await websockets.connect(f"ws://127.0.0.1:{port}")
++            d._reader_task=asyncio.create_task(transport._reader_loop())
++        await attach()
++        start=time.monotonic()
++        checks=0
++        fault_ms=[]
++        recovery_ms=[]
++        for cycle in range(10):
++            results=await asyncio.gather(*(transport._cdp("Fixture.echo",{"value":i},timeout=2,_retry=False) for i in range(30)))
++            assert [r["result"]["echo"] for r in results]==list(range(30))
++            checks+=30
++            try:
++                await transport._cdp("Fixture.stall",timeout=.03,_retry=False)
++            except TimeoutError:
++                assert d._ws.state.name=="OPEN"
++                assert not d._reader_task.done()
++                checks+=1
++            r=await transport._cdp("Fixture.echo",{"value":99},timeout=2,_retry=False)
++            assert r["result"]["echo"]==99
++            checks+=1
++            t=time.monotonic()
++            try:
++                await transport._cdp("Fixture.close",timeout=2,_retry=False)
++            except websockets.ConnectionClosed:
++                fault_ms.append((time.monotonic()-t)*1000)
++                assert not d._pending
++            else: raise AssertionError("fault not detected")
++            t=time.monotonic()
++            await CDPDriver._discard_transport(d)
++            await attach()
++            recovery_ms.append((time.monotonic()-t)*1000)
++        await CDPDriver._discard_transport(d)
++        print(json.dumps(dict(checks=checks,disconnects=len(fault_ms),recoveries=len(recovery_ms),fault_max_ms=round(max(fault_ms),2),local_reattach_max_ms=round(max(recovery_ms),2),pending=len(d._pending),seconds=round(time.monotonic()-start,3))))
++if __name__=="__main__":asyncio.run(main())

@@ -1,0 +1,12 @@
+FROM python:3.12-slim-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends chromium bash \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir 'aiohttp>=3.9,<4' \
+    && useradd --create-home --uid 10001 fixture
+WORKDIR /app
+COPY labs/owned_async/ /app/labs/owned_async/
+USER 10001:10001
+ENV PYTHONUNBUFFERED=1
+EXPOSE 8080
+HEALTHCHECK --interval=15s --timeout=3s --start-period=45s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=2).close()"
+ENTRYPOINT ["python","-m","labs.owned_async.service_0424"]

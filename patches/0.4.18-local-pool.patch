@@ -1,0 +1,312 @@
+--- a/chatgpt_web2api/lazy_tab_pool.py
++++ b/chatgpt_web2api/lazy_tab_pool.py
+@@ -1,75 +1,118 @@
+-"""Experimental browser tab lifecycle, independent of site/backend logic."""
++"""Session-keyed leases for controlled browser workloads; no site-specific logic."""
+ import asyncio
+ import logging
++import time
+ from contextlib import asynccontextmanager
+ 
+ logger = logging.getLogger(__name__)
+ 
+-
+ class LazyTabPool:
+-    """One warm slot, at most three active leases, idle eviction for extra tabs."""
+-    def __init__(self, browser, capacity=3, idle_seconds=60):
+-        if capacity < 1 or idle_seconds <= 0:
++    def __init__(self, browser, capacity=3, idle_seconds=300, memory_ratio=None,
++                 pressure_high=.80, pressure_low=.65):
++        if capacity < 1 or idle_seconds <= 0 or not 0 < pressure_low < pressure_high < 1:
+             raise ValueError("invalid pool configuration")
+-        self.browser = browser
+-        self.capacity = capacity
+-        self.idle_seconds = idle_seconds
++        self.browser, self.capacity, self.idle_seconds = browser, capacity, idle_seconds
++        self.memory_ratio = memory_ratio or (lambda: 0)
++        self.high, self.low = pressure_high, pressure_low
+         self.condition = asyncio.Condition()
+-        self.admission = asyncio.Lock()
+         self.leased = set()
+-        self.timers = {}
++        self.owners = {}
++        self.last_used = {}
+         self.closing = False
+-
+-    async def acquire(self, timeout=30):
++        self.limit = capacity
++        self.worker = None
++        self.evictions = 0
++        self.eviction_ms = 0.0
++
++    async def _drop(self, slot):
++        if slot in self.leased:
++            raise RuntimeError("active slot cannot be evicted")
++        started = time.monotonic()
++        await self.browser.drop(slot)
++        self.owners.pop(slot, None)
++        self.last_used.pop(slot, None)
++        self.evictions += 1
++        self.eviction_ms += (time.monotonic()-started)*1000
++
++    async def _maintain(self):
++        ratio = self.memory_ratio()
++        if ratio >= self.high:
++            self.limit = max(1, min(self.limit-1, len(self.owners)-1))
++        elif ratio <= self.low:
++            self.limit = min(self.capacity, self.limit+1)
++        now = time.monotonic()
++        idle = sorted((s for s in self.owners if s not in self.leased),
++                      key=lambda s: self.last_used.get(s, 0))
++        for slot in idle:
++            if len(self.owners) > self.limit or now-self.last_used.get(slot, now) >= self.idle_seconds:
++                await self._drop(slot)
++
++    async def _sweep(self):
++        while True:
++            await asyncio.sleep(min(2, self.idle_seconds))
++            async with self.condition:
++                if self.closing:
++                    return
++                try:
++                    await self._maintain()
++                except Exception:
++                    logger.exception("idle cleanup failed")
++                self.condition.notify_all()
++
++    async def acquire(self, timeout=30, session=None):
++        # Session IDs must originate from a trusted caller-scoped identity.
++        # Anonymous calls receive unique owners and never inherit prior page state.
++        owner = session if session is not None else object()
+         async with asyncio.timeout(timeout):
+-            async with self.admission:
+-                async with self.condition:
+-                    await self.condition.wait_for(
+-                        lambda: self.closing or len(self.leased) < self.capacity)
++            async with self.condition:
++                if self.worker is None:
++                    self.worker = asyncio.create_task(self._sweep())
++                while True:
+                     if self.closing:
+                         raise RuntimeError("pool is closing")
+-                    free = set(range(self.capacity)) - self.leased
+-                    slot = min(free, key=lambda x: (x not in self.browser.tabs, x))
+-                    self.leased.add(slot)
+-                    timer = self.timers.pop(slot, None)
+-                    if timer:
+-                        timer.cancel()
+-        return slot
+-
+-    async def _evict(self, slot):
+-        try:
+-            await asyncio.sleep(self.idle_seconds)
+-            async with self.condition:
+-                if slot not in self.leased and not self.closing:
+-                    await self.browser.drop(slot)
+-                    logger.info("Closed idle browser tab slot=%s", slot)
+-        except asyncio.CancelledError:
+-            raise
+-        except Exception:
+-            logger.exception("Idle tab cleanup failed for slot=%s", slot)
+-        finally:
+-            if self.timers.get(slot) is asyncio.current_task():
+-                self.timers.pop(slot, None)
++                    await self._maintain()
++                    matches = [s for s,o in self.owners.items() if o == owner]
++                    if matches:
++                        slot = matches[0]
++                        if slot not in self.leased and len(self.leased) < self.limit:
++                            self.leased.add(slot)
++                            return slot
++                    elif len(self.leased) < self.limit:
++                        if len(self.owners) >= self.limit:
++                            idle = [s for s in self.owners if s not in self.leased]
++                            if idle:
++                                await self._drop(min(idle,key=lambda s:self.last_used.get(s,0)))
++                        if len(self.owners) < self.limit:
++                            slot = min(set(range(self.capacity))-set(self.owners))
++                            self.owners[slot] = owner
++                            self.leased.add(slot)
++                            return slot
++                    await self.condition.wait()
+ 
+     async def release(self, slot):
+         async with self.condition:
+             self.leased.remove(slot)
+-            if slot != 0 and slot in self.browser.tabs and not self.closing:
+-                self.timers[slot] = asyncio.create_task(self._evict(slot))
++            self.last_used[slot] = time.monotonic()
+             self.condition.notify_all()
+ 
+     @asynccontextmanager
+-    async def lease(self, timeout=30):
+-        slot = await self.acquire(timeout)
++    async def lease(self, timeout=30, session=None):
++        slot = await self.acquire(timeout, session)
++        failed = True
+         try:
+             if slot not in self.browser.tabs:
+                 await self.browser.create(slot)
+             yield slot, self.browser.tabs[slot][1]
+-        except BaseException:
+-            await self.browser.drop(slot)
+-            raise
++            failed = False
+         finally:
+-            await self.release(slot)
++            async with self.condition:
++                self.leased.remove(slot)
++                self.last_used[slot] = time.monotonic()
++                try:
++                    if failed:
++                        await self._drop(slot)
++                finally:
++                    self.condition.notify_all()
+ 
+     async def close(self):
+         async with self.condition:
+@@ -77,10 +120,10 @@
+             self.condition.notify_all()
+             if self.leased:
+                 raise RuntimeError("cannot close pool with active leases")
+-            tasks = list(self.timers.values())
+-            self.timers.clear()
+-            for task in tasks:
+-                task.cancel()
+-        await asyncio.gather(*tasks, return_exceptions=True)
+-        for slot in list(self.browser.tabs):
+-            await self.browser.drop(slot)
++            task, self.worker = self.worker, None
++        if task:
++            task.cancel()
++            await asyncio.gather(task, return_exceptions=True)
++        async with self.condition:
++            for slot in list(self.owners):
++                await self._drop(slot)
+--- /dev/null
++++ b/chatgpt_web2api/baseline_tab_pool.py
+@@ -0,0 +1,86 @@
++"""Experimental browser tab lifecycle, independent of site/backend logic."""
++import asyncio
++import logging
++from contextlib import asynccontextmanager
++
++logger = logging.getLogger(__name__)
++
++
++class LazyTabPool:
++    """One warm slot, at most three active leases, idle eviction for extra tabs."""
++    def __init__(self, browser, capacity=3, idle_seconds=60):
++        if capacity < 1 or idle_seconds <= 0:
++            raise ValueError("invalid pool configuration")
++        self.browser = browser
++        self.capacity = capacity
++        self.idle_seconds = idle_seconds
++        self.condition = asyncio.Condition()
++        self.admission = asyncio.Lock()
++        self.leased = set()
++        self.timers = {}
++        self.closing = False
++
++    async def acquire(self, timeout=30):
++        async with asyncio.timeout(timeout):
++            async with self.admission:
++                async with self.condition:
++                    await self.condition.wait_for(
++                        lambda: self.closing or len(self.leased) < self.capacity)
++                    if self.closing:
++                        raise RuntimeError("pool is closing")
++                    free = set(range(self.capacity)) - self.leased
++                    slot = min(free, key=lambda x: (x not in self.browser.tabs, x))
++                    self.leased.add(slot)
++                    timer = self.timers.pop(slot, None)
++                    if timer:
++                        timer.cancel()
++        return slot
++
++    async def _evict(self, slot):
++        try:
++            await asyncio.sleep(self.idle_seconds)
++            async with self.condition:
++                if slot not in self.leased and not self.closing:
++                    await self.browser.drop(slot)
++                    logger.info("Closed idle browser tab slot=%s", slot)
++        except asyncio.CancelledError:
++            raise
++        except Exception:
++            logger.exception("Idle tab cleanup failed for slot=%s", slot)
++        finally:
++            if self.timers.get(slot) is asyncio.current_task():
++                self.timers.pop(slot, None)
++
++    async def release(self, slot):
++        async with self.condition:
++            self.leased.remove(slot)
++            if slot != 0 and slot in self.browser.tabs and not self.closing:
++                self.timers[slot] = asyncio.create_task(self._evict(slot))
++            self.condition.notify_all()
++
++    @asynccontextmanager
++    async def lease(self, timeout=30):
++        slot = await self.acquire(timeout)
++        try:
++            if slot not in self.browser.tabs:
++                await self.browser.create(slot)
++            yield slot, self.browser.tabs[slot][1]
++        except BaseException:
++            await self.browser.drop(slot)
++            raise
++        finally:
++            await self.release(slot)
++
++    async def close(self):
++        async with self.condition:
++            self.closing = True
++            self.condition.notify_all()
++            if self.leased:
++                raise RuntimeError("cannot close pool with active leases")
++            tasks = list(self.timers.values())
++            self.timers.clear()
++            for task in tasks:
++                task.cancel()
++        await asyncio.gather(*tasks, return_exceptions=True)
++        for slot in list(self.browser.tabs):
++            await self.browser.drop(slot)
+--- /dev/null
++++ b/chatgpt_web2api/memory_budget.py
+@@ -0,0 +1,35 @@
++"""Read the actual cgroup v2 resource counters; fail closed on unknown limit."""
++from pathlib import Path
++import os
++
++def snapshot(root=Path("/sys/fs/cgroup")):
++    def number(name):
++        try:
++            return int((root/name).read_text().strip())
++        except (OSError,ValueError):
++            return None
++    cpu = {}
++    try:
++        cpu = {k:int(v) for k,v in (line.split() for line in (root/"cpu.stat").read_text().splitlines())}
++    except (OSError,ValueError):
++        pass
++    rss = 0
++    count = 0
++    for p in Path("/proc").glob("[0-9]*"):
++        try:
++            if "chrom" not in (p/"comm").read_text().lower():
++                continue
++            status = (p/"status").read_text().splitlines()
++            rss += next((int(s.split()[1])*1024 for s in status if s.startswith("VmRSS:")),0)
++            count += 1
++        except (OSError,ValueError):
++            continue
++    return dict(memory_bytes=number("memory.current"), limit_bytes=number("memory.max"),
++                cpu_usec=cpu.get("usage_usec"), chromium_rss_bytes=rss, chromium_processes=count)
++
++def memory_ratio():
++    root=Path("/sys/fs/cgroup")
++    try:
++        return int((root/"memory.current").read_text())/int((root/"memory.max").read_text())
++    except (OSError,ValueError,ZeroDivisionError):
++        return 1.0

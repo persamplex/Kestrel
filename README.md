@@ -1,75 +1,136 @@
 # Kestrel
 
-**Kestrel is an independent performance-focused evolution of web2api, built to compete with and eventually outperform Sam's V10.**
+**Kestrel is a Chromium/CDP-based Web2API project. Its final goal is a reliable, OpenAI-compatible API for authorized browser-based web-service integrations, using the browser as the backend rather than a local inference model.**
 
-## Current Status — v0.4.19-lab (2026-12-06)
+Kestrel is an independent evolution of Web2API focused on reliability, session isolation, latency and resource efficiency. V10 is a historical performance reference. Kestrel is not Qwen, Ollama or a replacement for Chromium with a locally hosted language model.
 
-- The deployed browser-based 0.4.19-lab runtime is healthy; Chromium and CDP are connected.
-- A live independent request returned HTTP 200 in 35.388 s. Observed navigation: 25.424 s; submission: 2.079 s; response observation: 7.271 s; first observed content: 35.003 s.
-- The separate 0.4.23 local-Qwen experiment was stopped because it is not the browser runtime. Its latency is not comparable.
-- V10 remains unchanged.
-- The server source and GitHub main source are not yet reconciled. This status update does not claim that main builds the deployed 0.4.19 runtime.
-- The global request lock, full navigation fallback, and queue timeouts remain unresolved. The isolated 0.4.22 fixture is not deployed.
+## Current status (2026-12-06)
 
-### Target lifecycle for authorized browser integrations
+| Component | Status |
+| --- | --- |
+| Operational 0.4.19-lab | Existing browser runtime; previously observed healthy |
+| 0.4.24 | Source-only, unvalidated owned Chromium fixture candidate |
+| V10 | Unchanged |
+| Integration of 0.4.24 with legacy Web2API | Pending |
+| Real model responses through the new engine | Not implemented or verified |
+| Build, deployment and new tests for 0.4.24 | Not performed |
 
-Each independent conversation owns a separate page; follow-ups reuse that conversation's page while it is valid. Idle lifetime is 300 seconds after the last completed request, with active requests protected from eviction. Test isolated asynchronous dispatch, per-session locking, cancellation, bounded resource usage, and warm preparation against an owned fixture before deployment. Keep authentication, privacy, rate limits, and ownership checks intact. No speedup is claimed without comparable measured results.
+The main branch contains the new owned-fixture engine and preserves the legacy source. It is not a claim that the legacy runtime builds the deployed 0.4.19 image or that 0.4.24 is a production replacement. The deployed containers have not been changed by this source update.
 
-## Live results (2026-12-05)
+The 0.4.24 service creates a fresh temporary Chromium profile and loads a local HTML fixture. It produces deterministic fixture responses, not language-model output. This fixture is a development and validation step, **not the final product**.
 
-| Run | V10 | Kestrel | HTTP |
-| --- | ---: | ---: | --- |
-| Original (0.4.0) | 6.227 s | 10.397 s | Both 200 |
-| Follow-up (0.4.0) | 6.828 s | 12.217 s | Both 200 |
-| Warm deployment (0.4.4) | 5.874 s | 8.290 s | Both 200 |
+## Target architecture
 
-Prompt: `Explain what a Docker container is in one short sentence.`
-
-Kestrel 0.4.4 completed the request in 32.1% less time than the immediately preceding Kestrel 0.4.0 observation. V10 remains faster by 2.416 s in the latest pair. These are individual observations, not a statistically established speedup. The paired harness checks nonempty content and stop finish reason, not semantic equivalence unless an expected exact output is specified.
-
-## Configuration and deployment
-
-V10 had warm preparation enabled and 3 CPU cores / 2 GiB RAM. Kestrel 0.4.0 had warm preparation disabled and 2 CPU cores / 1.5 GiB RAM. Kestrel 0.4.4 retains the smaller resource limits, with the existing warm preparation enabled. Observed Kestrel navigation: 3.571 s -> 0.006 s; validation: 2.997 s -> 0.862 s; submission: 1.975 s -> 1.224 s. The latest CDP call count was 34 versus 80. The comparison combines version and configuration changes, so causal attribution requires further controlled trials. The initial upgrade failed due to the Chromium profile hostname lock; rollback restored service, and a second deployment preserving the original hostname succeeded without deleting the profile lock or session data. The old container is retained for rollback.
-
-## Source and build
-
-Kestrel 0.4.4 source, tests, and deployment files are imported from the server snapshot; 72 tracked files matched by Git blob hash (other paths were deliberately modified documentation, benchmark formatting, or a redundant empty marker). See `KESTREL.md` for design notes. The original standalone Dockerfile builds the runtime; `Dockerfile.kestrel` expects the existing V10 base image.
-
-```bash
-docker build -t kestrel:0.4.4 .
-python -m unittest discover -s tests -v
+```mermaid
+flowchart TD
+    A[OpenAI-compatible Web2API] --> B[Authentication and admission control]
+    B --> C[Async Dispatcher]
+    C --> D[Bounded workers and per-session ordering]
+    D --> E[Session Manager]
+    E --> F[Browser Pool and context ownership]
+    F --> G[Chromium / CDP]
+    G --> H[Authorized web-service adapter]
+    H --> I[JSON / SSE response]
+    F --- J[Warm preparation and resource limits]
+    C --- K[Structured metrics and error handling]
 ```
 
-The full GitHub source snapshot was tested inside the existing 0.4.4 image in a network-isolated container: 53 passed, 1 skipped, 0 failed (54 total).
+This is the target architecture. The owned fixture implements several of these components in isolation; a production adapter is not yet integrated.
 
-## Paired benchmarking
+### Engineering objectives
 
-Set `BENCH_KEY_A` and `BENCH_KEY_B` in the local environment, then run `paired_benchmark.py --a URL_A --b URL_B --model MODEL --prompt 'PROMPT' --pairs 10 --output report.json`.
+- Preserve Chromium/CDP as the browser backend; use only destinations that explicitly permit the intended automation.
+- Provide independent bounded workers, backpressure, cancellation and per-conversation ordering.
+- Reuse valid session-owned pages; expire idle sessions after a configurable TTL (default 300 seconds), never evicting active leases.
+- Bound browser contexts and warm spares using resource pressure; preserve readiness and ownership checks.
+- Support incremental SSE with separate first-content and first-write timing, no duplicated deltas, and correct termination.
+- Respect authentication, access controls, provider quotas and rate limits. Do not retry an uncertain submission automatically.
+- Record structured phase timing and sanitized errors without credentials, cookies, tokens or private conversation content.
+- Preserve Git history and rollback options. Measure real improvements before claiming performance gains.
 
-The benchmark alternates order, reports success/failure counts and p50/p95 only for valid responses, and does not store keys or response content. Use `--expect PONG` for a deterministic output check. It measures full HTTP response latency, not internal model inference.
+## What is in 0.4.24
 
-Raw reports: `benchmark-live-existing.json`, `benchmark-round-current.json`, `benchmark-round-warm-044.json`.
+| Path | Purpose |
+| --- | --- |
+| `labs/owned_async/engine.py` | Bounded async dispatch, job timing and cancellation |
+| `labs/owned_async/dynamic_pool.py` | Context lifecycle, TTL, memory pressure and warm spare scheduling |
+| `labs/owned_async/browser.py` | Local Chromium fixture adapter, readiness checks and incremental output |
+| `labs/owned_async/local_pipe.py` | Async CDP pipe, bounded commands and failure handling |
+| `labs/owned_async/idempotency.py` | Bounded in-process duplicate-request registry |
+| `labs/owned_async/memory_budget.py` | cgroup memory accounting |
+| `labs/owned_async/service_0424.py` | Authenticated loopback fixture HTTP/JSON/SSE service |
+| `labs/owned_async/test_*.py` | Local test sources; not rerun for 0.4.24 |
+| `Dockerfile.owned-0424` | Independent fixture image and health check |
+| `chatgpt_web2api/` | Legacy Web2API source, not replaced by the fixture |
 
-## Engineering principles
+## Configuration
 
-1. Preserve authentication, privacy and identity checks, valid response semantics, and streaming.
-2. Optimize only measured overhead.
-3. Compare equivalent configurations and repeat trials.
-4. Keep credentials, cookies, and runtime profiles off GitHub.
-5. Release changes only with reproducible tests and disclose failed attempts.
+Defaults for the isolated fixture candidate, not operational performance measurements:
 
-## Round 3: paired resource profiling
+| Setting (KESTREL_ prefix) | Default |
+| --- | --- |
+| WORKERS | 2 |
+| QUEUE_LIMIT | 8 |
+| MAX_TABS | 4 |
+| SESSION_TTL | 300 s |
+| WARM_SPARES | 1 |
+| WARM_DELAY | 0.8 s |
+| MEMORY_HIGH | 0.8 |
+| QUEUE_TIMEOUT | 15 s |
+| POOL_TIMEOUT | 15 s |
+| ATTACH_TIMEOUT | 5 s |
+| NAVIGATION_TIMEOUT | 10 s |
+| VALIDATION_TIMEOUT | 3 s |
+| SUBMISSION_TIMEOUT | 3 s |
+| FIRST_CONTENT_TIMEOUT | 3 s |
+| COMPLETION_TIMEOUT | 5 s |
+| WRITE_TIMEOUT | 5 s |
+| LOG_LEVEL | INFO |
 
-Six paired PONG trials, twelve correct responses. The latest evidence is in [the Round 3 report](docs/round3-report.md). Kestrel remains behind V10; matching CPU limits temporarily reduced observed throttling. Production limits were restored. The new `profiled_benchmark.py` records cgroup CPU and memory snapshots and failure-aware paired statistics. Full suite: 58 passed, one skipped.
+See the [release notes](labs/owned_async/RELEASE-0424.md) for the complete configuration, key-file handling, isolated deployment, deferred validation, and rollback instructions.
 
-## Round 4: warm scheduling experiments
+## Build and validate the owned fixture
 
-Two experimental versions were built, deployed and measured in six paired PONG trials (12/12 correct responses). Neither improved observed end-to-end latency over 0.4.4, so the baseline was restored. The source branches, raw measurements and rejected hypotheses are documented in the [Round 4 report](docs/round4-report.md). The main runtime remains 0.4.4.
+These commands are provided for future approved validation; they have not been executed for 0.4.24.
 
-## Round 5: send-readiness and stage timing
+```sh
+docker build -f Dockerfile.owned-0424 -t kestrel-owned:0.4.24 .
+docker run --rm --network none --memory 768m --cpus 1.5 \
+  --entrypoint python kestrel-owned:0.4.24 \
+  -m unittest discover -s labs/owned_async -p 'test_*.py'
+```
 
-0.4.7 experimental branch: local readiness median 117.1 → 10.8 ms; live candidate median 7.659 s versus 0.4.4 baseline 8.282 s (two pairs per batch, not a causal speedup). V10 remains ahead. 63 tests passed, one skipped. See [Round 5 report](docs/round5-report.md) for all measurements and limitations.
+The fixture service binds to loopback and uses a separate temporary profile. Follow the isolated deployment instructions in the release notes; do not mount a production browser profile, publish its endpoint or use the fixture with untrusted remote pages. The fixture accepts only the `owned-fixture` model identifier. It is not a full implementation of the OpenAI API.
 
-## Round 6: CDP wire profiling
+## Historical evidence (not 0.4.24 results)
 
-Experimental 0.4.8: 10/10 correct live responses, Kestrel wins 1 of 5 pairs, V10 wins 4. Medians 7.541 s vs 6.060 s. Final mouse release median 1.639 s; transport timing locates most measured delay before the browser response arrives. 68 tests passed, one skipped. This is diagnostic work rather than a proven speedup. See [Round 6 report](docs/round6-report.md).
+| Measurement | Previously reported value |
+| --- | --- |
+| 0.4.19 independent response | 35.388 s / 37.622 s |
+| 0.4.19 navigation | Approximately 25.4–26.5 s |
+| 0.4.19 operational memory | Approximately 696 MiB |
+| Previous owned fixture, new conversation | 3.002 s |
+| Previous owned fixture, continuation | 0.942 s |
+| Previous owned fixture, peak memory | 496 MiB |
+| Previous owned fixture tests / requests | 26 / 36 successful |
+
+Fixture timings are not real model response timings, and historical observations are not equivalent controlled benchmarks. No new benchmark, model request, test, build or deployment was performed for 0.4.24. Historical reports remain available in Git history and repository documentation.
+
+## Remaining work
+
+- Reconcile operational source and repository source. The earlier comparison found 29 identical, 13 different and 3 absent top-level Python modules relative to the 0.4.22 base.
+- Validate the candidate in the network-isolated owned fixture; verify ordering, cancellation, ownership, expiry, SSE, resource pressure and error handling.
+- Integrate the reusable engine with a supported, explicitly authorized destination and review its authentication, privacy and quota semantics before deployment.
+- Complete multi-principal authorization, persistent idempotency if required, transport recovery, adaptive CPU-based sizing and recovery telemetry. The existing fixture supports one authenticated principal and in-memory state.
+- Confirm compatibility with the legacy runtime before replacing any operational container. Maintain a rollback path and publish measured results only after approved validation.
+
+## Documentation
+
+- [0.4.24 release and deployment notes](labs/owned_async/RELEASE-0424.md)
+- [Changelog](CHANGELOG.md)
+- [Owned async fixture](labs/owned_async/README.md)
+- [0.4.22 historical fixture report](labs/owned_async/REPORT-0422.md)
+- [0.4.19 handoff](docs/0.4.19-lab-handoff.md)
+- [Engineering notes](KESTREL.md)
+
+The project goal is Web2API, not local model inference. The current fixture is an intentionally isolated development environment; final operational integration remains outstanding.

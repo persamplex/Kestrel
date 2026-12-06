@@ -1,0 +1,382 @@
+--- /dev/null
++++ b/tests/local_pipe.py
+@@ -0,0 +1,58 @@
++"""Local fixture transport, using Chromium's documented debugging pipe."""
++import asyncio, json, os, shutil, time
++class Pipe:
++    def __init__(self):
++        self.seq=0; self.pending={}; self.events={}; self.proc=None
++    async def start(self,path):
++        r,w=os.pipe(); r2,w2=os.pipe()
++        try:
++            self.proc=await asyncio.create_subprocess_exec("bash","-c",
++              'exec 3<&"$1" 4>&"$2"; shift 2; exec "$@"', "pipe",str(r),str(w2),
++              shutil.which("chromium"),"--headless","--no-sandbox","--disable-gpu",
++              "--disable-dev-shm-usage","--disable-background-networking","--no-first-run",
++              "--remote-debugging-pipe","--user-data-dir="+str(path),"about:blank",
++              pass_fds=(r,w2),stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
++        finally:
++            os.close(r); os.close(w2)
++        self.write_fd=w
++        self.reader=asyncio.StreamReader(limit=16*1024*1024)
++        self.readfile=os.fdopen(r2,"rb",buffering=0)
++        self.transport,_=await asyncio.get_running_loop().connect_read_pipe(lambda:asyncio.StreamReaderProtocol(self.reader),self.readfile)
++        self.task=asyncio.create_task(self.read())
++        await self.cmd("Browser.getVersion",timeout=15)
++    async def read(self):
++        try:
++            while True:
++                data=await self.reader.readuntil(b"\0")
++                r=json.loads(data[:-1])
++                if "id" in r:
++                    fut=self.pending.get(r["id"])
++                    if fut and not fut.done(): fut.set_result(r)
++                else:
++                    q=self.events.get(r.get("sessionId"))
++                    if q is not None: q.put_nowait(r)
++        except (EOFError,asyncio.IncompleteReadError):
++            for f in self.pending.values():
++                if not f.done(): f.set_exception(RuntimeError("browser pipe closed"))
++    async def cmd(self,method,params=None,sid=None,timeout=15):
++        self.seq+=1; mid=self.seq
++        msg=dict(id=mid,method=method,params=params or {})
++        if sid: msg["sessionId"]=sid
++        fut=asyncio.get_running_loop().create_future()
++        self.pending[mid]=fut
++        try:
++            os.write(self.write_fd,json.dumps(msg).encode()+b"\0")
++            r=await asyncio.wait_for(fut,timeout)
++            if "error" in r: raise RuntimeError(r["error"])
++            return r.get("result",{})
++        finally: self.pending.pop(mid,None)
++    async def stop(self):
++        try: await self.cmd("Browser.close",timeout=3)
++        except Exception: pass
++        os.close(self.write_fd)
++        try: await asyncio.wait_for(self.proc.wait(),5)
++        except TimeoutError:
++            self.proc.kill(); await self.proc.wait()
++        self.task.cancel()
++        await asyncio.gather(self.task,return_exceptions=True)
++        self.transport.close()
+--- /dev/null
++++ b/tests/local_pool_benchmark.py
+@@ -0,0 +1,124 @@
++import asyncio, json, os, shutil, tempfile, time, statistics, sys
++from pathlib import Path
++import aiohttp, websockets
++from chatgpt_web2api.browser_cdp_connection import BrowserCDPConnection
++from chatgpt_web2api.memory_budget import snapshot, memory_ratio
++from chatgpt_web2api.lazy_tab_pool import LazyTabPool
++from chatgpt_web2api.baseline_tab_pool import LazyTabPool as Baseline
++
++PORT=19222
++from tests.local_pipe import Pipe
++class LocalBrowser:
++    def __init__(self,path):
++        self.path=path
++        self.tabs={}
++        self.cdp=Pipe()
++        self.navigations=0
++        self.nav_ms=[]
++        self.ready_ms=[]
++    async def start(self):
++        t=time.monotonic()
++        await self.cdp.start(self.path/"profile")
++        self.startup_ms=(time.monotonic()-t)*1000
++    async def create(self,slot):
++        tid=(await self.cdp.cmd("Target.createTarget",{"url":"about:blank"}))["targetId"]
++        self.tabs[slot]=(tid,tid)
++    async def drop(self,slot):
++        if slot not in self.tabs: return
++        tid,_=self.tabs[slot]
++        r=await self.cdp.cmd("Target.closeTarget",{"targetId":tid})
++        if not r.get("success"): raise RuntimeError("close failed")
++        self.tabs.pop(slot)
++    async def work(self,tid,session,reuse):
++        url=(self.path/"fixture.html").as_uri()+"#"+str(session)
++        sid=(await self.cdp.cmd("Target.attachToTarget",{"targetId":tid,"flatten":True}))["sessionId"]
++        q=self.cdp.events[sid]=asyncio.Queue()
++        async def cmd(method,params=None):
++            return await self.cdp.cmd(method,params,sid)
++        try:
++            await cmd("Page.enable")
++            current=await cmd("Runtime.evaluate",{"expression":"location.href","returnByValue":True})
++            if not reuse or current["result"].get("value")!=url:
++                t=time.monotonic()
++                r=await cmd("Page.navigate",{"url":url})
++                if r.get("errorText"): raise RuntimeError(r["errorText"])
++                if "loaderId" in r:
++                    async with asyncio.timeout(15):
++                        while (await q.get()).get("method")!="Page.loadEventFired": pass
++                self.nav_ms.append((time.monotonic()-t)*1000)
++                self.navigations+=1
++            t=time.monotonic()
++            expr="({ready:document.readyState==='complete' && !!document.querySelector('#ready'),session:location.hash.slice(1)})"
++            r=await cmd("Runtime.evaluate",{"expression":expr,"returnByValue":True})
++            assert r["result"]["value"]==dict(ready=True,session=str(session)),r
++            self.ready_ms.append((time.monotonic()-t)*1000)
++        finally:
++            self.cdp.events.pop(sid,None)
++            await self.cdp.cmd("Target.detachFromTarget",{"sessionId":sid})
++    async def stop(self):
++        await self.cdp.stop()
++
++def p95(vals):
++    return sorted(vals)[max(0,(__import__("math").ceil(.95*len(vals)))-1)] if vals else None
++
++async def scenario(mode,n):
++    with tempfile.TemporaryDirectory() as d:
++        path=Path(d)
++        (path/"fixture.html").write_text("<html><body><main id='ready'>Owned benchmark page</main><script>window.arr=new Uint8Array(4*1024*1024);window.arr.fill(1)</script></body></html>")
++        browser=LocalBrowser(path)
++        await browser.start()
++        pool=Baseline(browser,capacity=20,idle_seconds=300) if mode=="baseline" else LazyTabPool(browser,capacity=20,idle_seconds=300,memory_ratio=memory_ratio)
++        times=[]; acquire=[]; errors=[]; samples=[]; peak_tabs=0; running=True
++        async def sample():
++            nonlocal peak_tabs
++            while running:
++                samples.append(snapshot())
++                peak_tabs=max(peak_tabs,len(browser.tabs))
++                await asyncio.sleep(.10)
++        before=snapshot()
++        monitor=asyncio.create_task(sample())
++        async def request(i):
++            t=time.monotonic()
++            try:
++                ctx=pool.lease(timeout=30) if mode=="baseline" else pool.lease(timeout=30,session=("fixture",i))
++                async with ctx as (_,tid):
++                    acquire.append((time.monotonic()-t)*1000)
++                    await browser.work(tid,i,mode!="baseline")
++                times.append((time.monotonic()-t)*1000)
++            except Exception as e:
++                errors.append(type(e).__name__+":"+str(e)[:100])
++        try:
++            for _ in range(2):
++                await asyncio.gather(*(request(i) for i in range(n)))
++            peak_tabs=max(peak_tabs,len(browser.tabs))
++            await asyncio.sleep(.2)
++            active=snapshot()
++            t=time.monotonic()
++            await pool.close()
++            close_ms=(time.monotonic()-t)*1000
++            await asyncio.sleep(1)
++            after=snapshot()
++        finally:
++            running=False
++            await monitor
++            await browser.stop()
++        peak=max((s["memory_bytes"] or 0) for s in samples)
++        crss=max(s["chromium_rss_bytes"] for s in samples)
++        return dict(mode=mode,sessions=n,requests=2*n,success=len(times),errors=errors,
++            peak_tabs=peak_tabs,startup_ms=round(browser.startup_ms,2),
++            p50_ms=round(statistics.median(times),2) if times else None,p95_ms=round(p95(times),2) if times else None,
++            acquire_p95_ms=round(p95(acquire),2) if acquire else None,
++            navigation_p95_ms=round(p95(browser.nav_ms),2) if browser.nav_ms else None,
++            readiness_p95_ms=round(p95(browser.ready_ms),2) if browser.ready_ms else None,
++            navigations=browser.navigations,peak_memory_mib=round(peak/1048576,1),
++            chromium_rss_peak_mib=round(crss/1048576,1),
++            idle_memory_mib=round(active["memory_bytes"]/1048576,1),
++            after_close_memory_mib=round(after["memory_bytes"]/1048576,1),
++            cpu_seconds=round((after["cpu_usec"]-before["cpu_usec"])/1e6,3),
++            close_ms=round(close_ms,2),evictions=getattr(pool,"evictions",None))
++
++async def main():
++    mode=sys.argv[1]
++    for n in (1,3,5,10,20):
++        print(json.dumps(await scenario(mode,n)),flush=True)
++if __name__=="__main__": asyncio.run(main())
+--- /dev/null
++++ b/tests/local_pressure.py
+@@ -0,0 +1,51 @@
++"""Actual cgroup pressure on isolated project-owned fixture; never hits a network."""
++import asyncio,json,tempfile,time
++from pathlib import Path
++from tests.local_pool_benchmark import LocalBrowser
++from chatgpt_web2api.lazy_tab_pool import LazyTabPool
++from chatgpt_web2api.memory_budget import memory_ratio,snapshot
++
++async def main():
++    with tempfile.TemporaryDirectory() as d:
++        path=Path(d)
++        (path/"fixture.html").write_text("<html><body><main id='ready'>Fixture</main><script>window.arr=new Uint8Array(4*1024*1024);window.arr.fill(1)</script></body></html>")
++        b=LocalBrowser(path)
++        await b.start()
++        p=LazyTabPool(b,capacity=20,idle_seconds=300,memory_ratio=memory_ratio)
++        try:
++            async def fill(i):
++                async with p.lease(session=i) as (_,tid):
++                    await b.work(tid,i,True)
++            await asyncio.gather(*(fill(i) for i in range(20)))
++            before=snapshot()
++            async with p.lease(session=0) as (active,tid):
++                blocks=[]
++                while memory_ratio()<.82 and len(blocks)<26:
++                    block=bytearray(32*1024*1024)
++                    for i in range(0,len(block),4096): block[i]=1
++                    blocks.append(block)
++                pressured=snapshot()
++                pressure_ratio=memory_ratio()
++                t=time.monotonic()
++                async with asyncio.timeout(16):
++                    while p.evictions==0: await asyncio.sleep(.2)
++                await asyncio.sleep(4)
++                after=snapshot()
++                active_preserved=b.tabs.get(active,(None,))[0]==tid
++                await b.work(tid,0,True)
++                remaining=len(b.tabs)
++                eviction_count=p.evictions
++                pressure_seconds=time.monotonic()-t
++                blocks.clear()
++                del block
++                await asyncio.sleep(3)
++                relaxed=snapshot()
++            print(json.dumps(dict(before=before,pressured=pressured,after_eviction=after,relaxed=relaxed,
++                pressure_ratio=pressure_ratio,remaining_tabs=remaining,evictions=eviction_count,
++                active_preserved=active_preserved,pressure_seconds=pressure_seconds,
++                eviction_ms=p.eviction_ms)),flush=True)
++            assert pressure_ratio>=.8 and eviction_count>0 and active_preserved
++        finally:
++            await p.close()
++            await b.stop()
++if __name__=="__main__": asyncio.run(main())
+--- /dev/null
++++ b/tests/test_adaptive_pool.py
+@@ -0,0 +1,80 @@
++import asyncio
++import unittest
++from chatgpt_web2api.lazy_tab_pool import LazyTabPool
++
++class FakeBrowser:
++    def __init__(self):
++        self.tabs={}
++        self.created=[]
++        self.dropped=[]
++    async def create(self,slot):
++        assert slot not in self.tabs
++        self.tabs[slot]=(slot,object())
++        self.created.append(slot)
++    async def drop(self,slot):
++        self.tabs.pop(slot,None)
++        self.dropped.append(slot)
++
++class AdaptiveTests(unittest.IsolatedAsyncioTestCase):
++    async def asyncSetUp(self):
++        self.b=FakeBrowser()
++        self.ratio=0
++        self.p=LazyTabPool(self.b,capacity=3,idle_seconds=.08,memory_ratio=lambda:self.ratio)
++    async def asyncTearDown(self):
++        await self.p.close()
++    async def test_same_session_reuses(self):
++        async with self.p.lease(session="a") as first: pass
++        async with self.p.lease(session="a") as second: pass
++        self.assertIs(first[1],second[1])
++        self.assertEqual(len(self.b.created),1)
++    async def test_distinct_session_never_reuses_state(self):
++        async with self.p.lease(session="a") as first: pass
++        async with self.p.lease(session="b") as second: pass
++        self.assertIsNot(first[1],second[1])
++    async def test_duplicate_waits(self):
++        async with self.p.lease(session="a"):
++            with self.assertRaises(TimeoutError):
++                async with self.p.lease(timeout=.02,session="a"): pass
++        self.assertEqual(len(self.b.created),1)
++    async def test_lru(self):
++        for name in "abc":
++            async with self.p.lease(session=name): pass
++        async with self.p.lease(session="a"): pass
++        async with self.p.lease(session="d"): pass
++        self.assertEqual(self.b.dropped,[1])
++    async def test_active_not_evicted(self):
++        async with self.p.lease(session="a") as (active,_):
++            for name in "bc":
++                async with self.p.lease(session=name): pass
++            self.ratio=.90
++            async with self.p.condition:
++                await self.p._maintain()
++            self.assertIn(active,self.b.tabs)
++            self.assertNotIn(active,self.b.dropped)
++    async def test_idle_ttl(self):
++        async with self.p.lease(session="a"): pass
++        await asyncio.sleep(.2)
++        self.assertFalse(self.b.tabs)
++    async def test_failed_lease_drops(self):
++        with self.assertRaises(ValueError):
++            async with self.p.lease(session="a"): raise ValueError()
++        self.assertFalse(self.b.tabs)
++        self.assertFalse(self.p.leased)
++    async def test_cancelled_lease_drops(self):
++        ready=asyncio.Event()
++        async def hold():
++            async with self.p.lease(session="a"):
++                ready.set()
++                await asyncio.Future()
++        t=asyncio.create_task(hold())
++        await ready.wait()
++        t.cancel()
++        with self.assertRaises(asyncio.CancelledError): await t
++        self.assertFalse(self.p.leased)
++        self.assertFalse(self.b.tabs)
++    async def test_anonymous_owners_not_reused(self):
++        async with self.p.lease() as first: pass
++        async with self.p.lease() as second: pass
++        self.assertIsNot(first[1],second[1])
++
++if __name__=="__main__": unittest.main()
+--- /dev/null
++++ b/docs/browser-pool-0418-lab.md
+@@ -0,0 +1,54 @@
++# Kestrel browser pool 0.4.18-lab
++
++Status: isolated experimental image only; production API remains 0.4.17.
++The original source directory and image were preserved; the baseline pool
++was copied unchanged. No production settings, credentials or profile changed.
++
++## Architecture
++
++The candidate LazyTabPool has caller-scoped session keys, one lease per
++session, lazy creation, a 300-second idle TTL, bounded capacity, LRU idle
++eviction and a periodic maintenance task. Cgroup v2 memory.current and
++memory.max are used for pressure-driven admission (80% high, 65% low);
++CPU usage and aggregate Chromium RSS/process count are sampled. RSS
++double-counts shared pages; cgroup memory is the authoritative container
++figure. Failed/cancelled leases discard the tab without replay.
++The local fixture runs one Chromium per scenario using its documented
++debugging pipe and local files only; readiness uses browser load events
++plus explicit DOM/session validation. The lab uses the original offline
++fixture Chromium flags including --no-sandbox, not suitable for untrusted
++pages. The image must be run with --network none and an isolated profile.
++
++## Benchmark
++
++Both pools: same Chromium image, 2 CPU, 1536 MiB RAM, swap disabled, maximum
++20 tabs and 300 s TTL, two waves per scenario. The baseline is the unused
++0.4.17 pool component rather than its production API. Startup excluded
++from individual requests. Baseline fixture navigates for each request
++because baseline pool has no owner identity; candidate checks URL and
++readiness before reuse. One run per variant, not randomized. Fixture only,
++not a real API performance claim.
++
++|Sessions|Baseline peak MiB|Candidate peak MiB|Baseline p95 ms|Candidate p95 ms|Baseline nav|Candidate nav|
++|---:|---:|---:|---:|---:|---:|---:|
++|1|208.4|198.3|1449.33|1203.82|2|1|
++|3|241.2|230.4|1425.29|1400.55|6|3|
++|5|282.1|262.2|2316.23|2146.46|10|5|
++|10|370.1|359.1|3293.35|3530.05|20|10|
++|20|536.4|524.0|5241.29|5416.78|40|20|
++
++Both passed 78/78 fixture requests. Nine pool unit tests passed;
++full unittest discovery: 114 run, 1 skipped, 113 passed. Pressure test:
++84.1% cgroup limit, three idle evictions, active target preserved.
++Raw data: baseline-local.jsonl, candidate-local.jsonl, pressure-local.jsonl.
++P95 regressed at 10 and 20 tabs, so no general speed gain is claimed.
++
++## Not validated / release gates
++
++Production APIServer still uses shared driver and mutable state. Before
++production wiring, isolate authenticated caller identity, browser storage
++contexts, conversation leases, error and cancellation paths; retain existing
++authentication and service protections. Validate browser crash recovery,
++profile persistence, actual long-duration leak behavior and API integration
++on owned test pages. The local fixture does not establish account-level
++isolation. No external service calls or production cutover were performed.
