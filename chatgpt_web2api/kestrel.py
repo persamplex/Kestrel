@@ -42,6 +42,7 @@ async def queue_slot(lock, seconds):
         async with asyncio.timeout(seconds):
             await lock.acquire()
     except TimeoutError as exc:
+        mark("queue_expired")
         raise QueueDeadline("Local request queue deadline exceeded; message not submitted") from exc
     try:
         yield
@@ -96,6 +97,7 @@ class Runtime:
             pairs = {
                 "total_ms":("received","finished"),
                 "queue_ms":("queue_enter","local_lock"),
+                "queue_timeout_ms":("queue_enter","queue_expired"),
                 "mutation_lock_ms":("local_lock","lock_acquired"),
                 "recovery_ms":("recovery_start","recovery_end"),
                 "navigation_ms":("navigation_start","navigation_end"),
@@ -135,4 +137,4 @@ class Runtime:
         methods = Counter()
         for sample in successful:
             methods.update(sample.get("cdp_methods", {}))
-        return web.json_response({"version":"kestrel-"+__version__,"cdp_methods_window":dict(methods),"inflight":self.inflight,"limit":self.limit,"queue_timeout_seconds":self.queue_seconds,"rejected":self.rejected,"statuses":dict(self.status),"window":len(self.samples),"success_latency":summary})
+        return web.json_response({"version":"kestrel-"+__version__,"cdp_methods_window":dict(methods),"inflight":self.inflight,"limit":self.limit,"browser_workers_per_process":1,"execution_mode":"serialized","queue_timeout_seconds":self.queue_seconds,"rejected":self.rejected,"statuses":dict(self.status),"window":len(self.samples),"success_latency":summary})

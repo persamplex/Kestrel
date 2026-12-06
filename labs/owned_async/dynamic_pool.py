@@ -13,11 +13,15 @@ class DynamicPool:
         self.spares=[]; self.warm_spares=warm_spares; self.prepare_delay=prepare_delay
         self.last_activity=time.monotonic()-prepare_delay; self.waiters={}; self.next_slot=0; self.worker=None; self.closed=False
         self.pressure=False; self.evictions=0; self.created=0; self.hits=0; self.warm_hits=0
-        self.peak_tabs=0; self.prepare_failures=0; self.cleanup_failures=0
+        self.peak_tabs=0; self.peak_leased=0; self.prepare_failures=0; self.cleanup_failures=0
         self.creating=False; self.retiring=set()
     @property
     def spare(self):
         return self.spares[0] if self.spares else None
+    def _oldest_new_waiter(self):
+        # dict insertion order is the acquisition arrival order.
+        return next((session for session in self.waiters
+                     if session not in self.owners.values()), None)
     def _prepare_allowed(self):
         demand=sum(s not in self.owners.values() for s in self.waiters)
         return (not self.prepare_delay or demand>len(self.spares) or
@@ -115,11 +119,12 @@ class DynamicPool:
                         if match is not None:
                             if match not in self.leased and match not in self.retiring:
                                 if self.clock()-self.last_used[match]<self.idle_seconds:
-                                    self.leased.add(match); self.hits+=1; self.last_activity=time.monotonic(); return match
+                                    self.leased.add(match); self.peak_leased=max(self.peak_leased,len(self.leased)); self.hits+=1; self.last_activity=time.monotonic(); return match
                                 self.cv.notify_all()
-                        elif not self.pressure and self.spare is not None:
+                        elif (not self.pressure and self.spare is not None
+                              and self._oldest_new_waiter()==session):
                             slot=self.spares.pop(0)
-                            self.owners[slot]=session; self.leased.add(slot); self.warm_hits+=1
+                            self.owners[slot]=session; self.leased.add(slot); self.peak_leased=max(self.peak_leased,len(self.leased)); self.warm_hits+=1
                             self.last_activity=time.monotonic(); self.cv.notify_all(); return slot
                         await self.cv.wait()
                 finally:

@@ -1,0 +1,7 @@
+FROM chatgpt-web2api:v10-queue-fast-20261205
+WORKDIR /app
+COPY labs/owned_async/ /app/labs/owned_async/
+ENV HOME=/tmp PYTHONUNBUFFERED=1
+USER 10001:10001
+HEALTHCHECK --interval=10s --timeout=3s --start-period=45s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=2).close()"
+ENTRYPOINT ["/usr/bin/tini","-g","--","python","-m","labs.owned_async.service_0424"]

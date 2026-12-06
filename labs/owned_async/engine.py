@@ -60,10 +60,19 @@ class Job:
         self.metrics.setdefault("time_to_first_content_ms", round((clock()-self.created)*1000,3))
 
 class Dispatcher:
-    def __init__(self, workers=2, queue_limit=10, queue_timeout=30):
+    def __init__(self, workers=2, queue_limit=10, queue_timeout=30, *,
+                 min_workers=None, pressure=None, high=.8, low=.65):
         if workers < 1 or queue_limit < 1 or queue_timeout <= 0:
             raise ValueError("invalid limits")
+        if min_workers is not None and not 1 <= min_workers <= workers:
+            raise ValueError("invalid minimum workers")
+        if not 0 < low < high < 1:
+            raise ValueError("invalid pressure thresholds")
         self.workers, self.queue_limit, self.queue_timeout = workers, queue_limit, queue_timeout
+        self.min_workers = workers if min_workers is None else min_workers
+        self.pressure_probe, self.high, self.low = pressure, high, low
+        self.pressure = False
+        self.peak_active_workers = 0
         self.pending = collections.deque()
         self.active = set()
         self.condition = asyncio.Condition()
@@ -86,7 +95,7 @@ class Dispatcher:
                 "total_response_ms":round((clock()-job.created)*1000,3),
                 "failure_phase":job.phase if failure else None,
                 "exception_type":type(failure).__name__ if failure else None,
-                "submission_status":job.status,"active_workers":len(self.active),
+                "submission_status":job.status,**self.status(),
                 "recovery_events":[], **resources(), **job.metrics}
         log.info(json.dumps(data, separators=(",",":")))
 
@@ -115,17 +124,47 @@ class Dispatcher:
                 self.condition.notify_all()
             raise
 
+    def target_workers(self):
+        if self.pressure_probe is not None:
+            try:
+                ratio = self.pressure_probe()
+            except Exception:
+                ratio = 1.0
+            if ratio >= self.high: self.pressure = True
+            elif ratio <= self.low: self.pressure = False
+        if self.pressure:
+            return self.min_workers
+        demand = len(self.active) + len({j.session for j in self.pending if j.session not in self.active})
+        return min(self.workers, max(self.min_workers, demand))
+
+    def status(self):
+        return dict(max_workers=self.workers,min_workers=self.min_workers,
+                    target_workers=self.target_workers(),active_workers=len(self.active),
+                    peak_active_workers=self.peak_active_workers,queue_depth=len(self.pending),
+                    queue_limit=self.queue_limit,worker_pressure=self.pressure)
+
     def _eligible(self):
         return next((j for j in self.pending if j.session not in self.active),None)
+
+    def _can_dispatch(self):
+        return self.closed or (len(self.active) < self.target_workers() and self._eligible() is not None)
 
     async def _worker(self, worker):
         while True:
             async with self.condition:
-                await self.condition.wait_for(lambda:self.closed or self._eligible() is not None)
+                # The periodic check observes changing cgroup pressure even
+                # without a new request. Existing jobs are never cancelled to scale down.
+                while not self._can_dispatch():
+                    try:
+                        async with asyncio.timeout(.25):
+                            await self.condition.wait()
+                    except TimeoutError:
+                        pass
                 if self.closed: return
                 job = self._eligible()
                 self.pending.remove(job)
                 self.active.add(job.session)
+                self.peak_active_workers=max(self.peak_active_workers,len(self.active))
                 job.metrics["queue_wait_ms"] = round((clock()-job.created)*1000,3)
                 job.metrics["lock_acquisition_ms"] = 0.0 # reservation is atomic; contention is included in queue wait
                 job.task = asyncio.create_task(job.run(job))

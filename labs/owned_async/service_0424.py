@@ -14,8 +14,9 @@ from labs.owned_async.dynamic_pool import DynamicPool
 from labs.owned_async.engine import Dispatcher, Busy, StageTimeout
 from labs.owned_async.idempotency import Registry, Conflict, RegistryFull
 from labs.owned_async.memory_budget import memory_ratio
+from labs.owned_async.scaling import plan, cpu_budget, memory_budget
 
-VERSION = "0.4.24"
+VERSION = "0.4.24-fifo-lab"
 MODEL = "owned-fixture"
 HTML = """<!doctype html><meta charset=utf-8><main id="ready">owned fixture</main>
 <script>window.fixtureStart=()=>{window.first=new Promise(r=>setTimeout(()=>r('fixture'),100));
@@ -31,15 +32,23 @@ def number(name, default, lo, hi, kind=int):
 
 
 def settings():
+    worker_value=os.getenv("KESTREL_WORKERS","auto").lower()
+    requested=None if worker_value=="auto" else number("WORKERS",2,1,12)
+    high=number("MEMORY_HIGH", .8, .2, .95, float)
+    sizing=plan(requested=requested,max_workers=number("MAX_WORKERS",8,1,12),
+                min_workers=number("MIN_WORKERS",1,1,12),
+                max_tabs=number("MAX_TABS",6,2,12),warm=number("WARM_SPARES",1,1,3),
+                memory_high=high,reserve_mib=number("MEMORY_RESERVE_MB",320,128,4096),
+                per_tab_mib=number("MEMORY_PER_TAB_MB",128,64,1024),
+                workers_per_cpu=number("WORKERS_PER_CPU",2,1,4,float),
+                cpu_limit=cpu_budget(),ram_limit=memory_budget())
     return dict(
-        workers=number("WORKERS", 2, 1, 4),
+        **sizing,
         queue_limit=number("QUEUE_LIMIT", 8, 1, 64),
         queue_timeout=number("QUEUE_TIMEOUT", 15, 1, 120, float),
-        capacity=number("MAX_TABS", 4, 2, 12),
         ttl=number("SESSION_TTL", 300, 10, 3600, float),
-        warm=number("WARM_SPARES", 1, 1, 3),
         delay=number("WARM_DELAY", .8, 0, 30, float),
-        memory_high=number("MEMORY_HIGH", .8, .2, .95, float),
+        memory_high=high,
         pool_timeout=number("POOL_TIMEOUT", 15, 1, 120, float),
         write_timeout=number("WRITE_TIMEOUT", 5, 1, 30, float),
         stages={name: number(name.upper()+"_TIMEOUT", default, 1, 120, float)
@@ -60,6 +69,17 @@ def make_app(key, cfg, browser, pool, engine):
         ready = not pool.closed and not engine.closed and browser.cdp.healthy
         return web.json_response({"version":VERSION,"scope":"owned-fixture","ready":ready},
                                  status=200 if ready else 503)
+
+    async def metrics(req):
+        if not hmac.compare_digest(req.headers.get("Authorization","").encode(), b"Bearer "+key):
+            return error(401,"unauthorized")
+        return web.json_response({"scope":"owned-fixture",**engine.status(),
+            "max_tabs":pool.capacity,"active_tabs":len(browser.tabs),"leased_tabs":len(pool.leased),
+            "warm_spares":len(pool.spares),"owned_sessions":len(pool.owners),
+            "peak_tabs":pool.peak_tabs,"peak_leased_tabs":pool.peak_leased,"memory_ratio":memory_ratio(),"pool_pressure":pool.pressure,
+            "cpu_limit":cfg["cpu_limit"],"ram_limit_bytes":cfg["ram_limit_bytes"],
+            "memory_tab_cap":cfg["memory_tab_cap"],"cpu_worker_cap":cfg["cpu_worker_cap"],
+            "requested_workers":cfg["requested_workers"]})
 
     async def completion(req):
         if not hmac.compare_digest(req.headers.get("Authorization","").encode(), b"Bearer "+key):
@@ -159,6 +179,7 @@ def make_app(key, cfg, browser, pool, engine):
         return error(status,code)
 
     app.router.add_get("/healthz",health)
+    app.router.add_get("/metrics",metrics)
     app.router.add_post("/v1/chat/completions",completion)
     return app
 
@@ -180,8 +201,10 @@ async def serve():
             pool=DynamicPool(browser,capacity=cfg["capacity"],idle_seconds=cfg["ttl"],
                              memory_ratio=memory_ratio,high=cfg["memory_high"],
                              low=cfg["memory_high"]*.8,warm_spares=cfg["warm"],prepare_delay=cfg["delay"])
+            logging.info("Fixture resource plan: %s",json.dumps({k:cfg[k] for k in ("workers","min_workers","capacity","cpu_limit","ram_limit_bytes","requested_workers")}))
             async with Dispatcher(workers=cfg["workers"],queue_limit=cfg["queue_limit"],
-                                  queue_timeout=cfg["queue_timeout"]) as engine:
+                                  queue_timeout=cfg["queue_timeout"],min_workers=cfg["min_workers"],
+                                  pressure=memory_ratio,high=cfg["memory_high"],low=cfg["memory_high"]*.8) as engine:
                 await pool.wait_ready(timeout=30)
                 runner=web.AppRunner(make_app(key,cfg,browser,pool,engine),access_log=None,
                                      handler_cancellation=True,shutdown_timeout=10)

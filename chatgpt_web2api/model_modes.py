@@ -1,7 +1,11 @@
 """Public UI model selection and strict per-chat privacy verification."""
+import asyncio
+import logging
 import json
 import re
 from .dom_wait import wait_dom
+
+logger = logging.getLogger(__name__)
 
 MODEL_IDS = tuple("GPT-6.2-" + prefix + effort
                   for prefix in ("shadow-", "") for effort in ("high","medium","instant"))
@@ -72,12 +76,26 @@ class UI:
     @staticmethod
     def radio(label):
         return "[...document.querySelectorAll('[role=menuitemradio]')].find(e=>e.getClientRects().length&&e.innerText.trim().split('\\n')[0]==="+json.dumps(label)+")"
+    async def open_family_menu(self, family):
+        # A newly navigated page may replace the picker during hydration.
+        # Retry only this pre-send UI read/open, never a message submission.
+        for attempt in range(2):
+            await self.open_menu(self.PICKER)
+            try:
+                await self.wait(family)
+                return
+            except ModeUnavailable as exc:
+                if attempt:
+                    raise ModeUnavailable("GPT-6.2 model menu unavailable after verified reopen") from exc
+                logger.info("Model family menu did not hydrate; reopening once before send")
+                await self.close_menu()
+                await asyncio.sleep(.2)
+
     async def set_effort(self,effort):
         value={"instant":0,"medium":1,"high":2}[effort]
         try:
-            await self.open_menu(self.PICKER)
             family=self.radio("GPT-6.2")
-            await self.wait(family)
+            await self.open_family_menu(family)
             checked=await self.js("(()=>{const e="+family+";return {selected:e?.getAttribute('aria-checked')==='true',label:document.querySelector('[role=menuitem][aria-label=\"Select model\"]')?.innerText.trim()||''};})()")
             if checked.get("selected") is True and checked.get("label","").lower()==effort:
                 return

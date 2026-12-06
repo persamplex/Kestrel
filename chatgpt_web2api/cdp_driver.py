@@ -1195,6 +1195,12 @@ class CDPDriver:
     async def navigate_new_chat(self, gizmo_id: str = None, *, temporary: bool = False, force_full: bool = False) -> None:
         """Navigate to a fresh chat. Optionally scope to a project gizmo."""
         import os
+        from .draft_recovery import enabled as draft_recovery_enabled, draft_probe, recover_plain_draft
+        recover_draft = not gizmo_id and draft_recovery_enabled()
+        if recover_draft and not force_full:
+            if await recover_plain_draft(self, temporary):
+                self._current_conv_id = None
+                return
         if not force_full and not gizmo_id and os.getenv("W2A_SPA_NAVIGATION", "1") == "1":
             from .spa_navigation import navigate_fresh
             if await navigate_fresh(self, temporary):
@@ -1287,7 +1293,20 @@ class CDPDriver:
             "&& !(editor.value || editor.textContent || '').trim() "
             "&& !document.querySelector('[data-message-author-role=user]');})"
         )
-        if not await wait_dom(self, predicate, timeout=30):
+        if recover_draft:
+            candidate = draft_probe(temporary)
+            ready_or_draft = (
+                "()=>(" + predicate + ")() || "
+                "(performance.timeOrigin!==" + json.dumps(old_document) + " && !!(" + candidate + ")())"
+            )
+            if not await wait_dom(self, ready_or_draft, timeout=30):
+                raise RuntimeError("Timed out waiting for a fresh chat composer")
+            if await self._js_strict("(" + predicate + ")()", timeout=3) is not True:
+                if not await recover_plain_draft(self, temporary):
+                    raise RuntimeError("Fresh composer contains a draft that could not be safely recovered")
+                if await self._js_strict("(" + predicate + ")()", timeout=3) is not True:
+                    raise RuntimeError("Fresh composer did not verify after draft recovery")
+        elif not await wait_dom(self, predicate, timeout=30):
             raise RuntimeError("Timed out waiting for a fresh chat composer")
         if temporary and not await self.on_temporary_page():
             raise RuntimeError("Temporary chat URL could not be confirmed")
@@ -1335,52 +1354,58 @@ class CDPDriver:
         Delegated to ChatGPTDom (Phase 5 PR3 extraction)."""
         return await self._dom._wait_for_composer(timeout)
 
-    async def navigate_conversation(self, conversation_id: str) -> None:
-        """Navigate to an existing conversation for multi-turn.
-
-        Sets ``self._current_conv_id`` ONLY after the live tab is verified
-        to be at ``/c/{conversation_id}`` with the composer ready. On a
-        verified failure (wrong landing URL, or readiness never observed)
-        clears any stale ``_current_conv_id`` matching the request and
-        raises — never admits an unverified conversation as current. This
-        is the invariant the auto-continue paths depend on: ``_current_conv_id``
-        means "the live tab is here", not "we attempted to go here".
-
-        P2 (2026-07-09): the readiness poll is now staged — it probes
-        url → document.readyState → app shell → composer in one JS call
-        and captures which stage failed. The error message names the stage
-        instead of the old opaque "did not reach a ready composer." Also
-        fast-fails with ``nav_displaced`` if the URL moves away from the
-        target mid-poll (detects SPA redirects / access-denied states).
-        """
-        from .dom_wait import wait_dom
-        url = f"https://chatgpt.com/c/{conversation_id}"
-        logger.info("Navigate to conversation: %s", url)
-        started = time.monotonic()
-        old_document = await self._js_strict("performance.timeOrigin")
-        self._current_conv_id = None
-        nav = await self._cdp("Page.navigate", {"url": url}, _retry=False)
-        if "error" in nav or nav.get("result", {}).get("errorText"):
-            raise RuntimeError("Browser navigation failed")
+    @staticmethod
+    def _conversation_readiness_probe(conversation_id, old_document=None):
+        """Read only readiness flags; do not collect conversation contents."""
         target = json.dumps(conversation_id)
-        old = json.dumps(old_document)
         editor = visible_editor(json.dumps(COMPOSER_SELECTOR + ", " + COMPOSER_FALLBACK_SELECTOR))
-        predicate = (
-            "(()=>{const u=new URL(location.href);"
-            f"const parts=u.pathname.split('/').filter(Boolean), i=parts.indexOf('c'), e={editor};"
-            f"if(u.origin!=='https://chatgpt.com'||i<0||parts[i+1]!=={target}||performance.timeOrigin==={old})return false;"
-            "return !!e && !e.matches(':disabled,[aria-disabled=true],[readonly]') "
-            "&& (e.isContentEditable||e.tagName==='TEXTAREA') "
-            "&& !(e.value||e.textContent||'').trim() "
-            "&& !!document.querySelector('[data-message-author-role=user],[data-message-author-role=assistant]') "
-            "&& !document.querySelector('[data-testid=stop-button]');})"
+        return (
+            "()=>{const u=new URL(location.href);"
+            f"const parts=u.pathname.split('/').filter(Boolean), e={editor};"
+            "const visible=x=>!!x.getClientRects().length&&getComputedStyle(x).visibility==='visible';"
+            f"const route=u.origin==='https://chatgpt.com'&&parts.some((x,i)=>x==='c'&&parts[i+1]==={target});"
+            "const turns=[...document.querySelectorAll('[data-message-author-role=user],[data-message-author-role=assistant],[data-turn-key]')];"
+            "return {route,document_ready:document.readyState!=='loading',"
+            f"document_changed:{'true' if old_document is None else 'performance.timeOrigin!=='+json.dumps(old_document)},"
+            "editor_present:!!e,editor_editable:!!e&&(e.isContentEditable||e.tagName==='TEXTAREA')&&!e.matches(':disabled,[aria-disabled=true],[readonly]'),"
+            "editor_empty:!!e&&!(e.value||e.textContent||'').trim(),"
+            "history_visible:turns.some(x=>visible(x)&&!!x.innerText.trim()),"
+            "idle:!document.querySelector('[data-testid=stop-button]'),"
+            "signed_in:!!document.querySelector('button[aria-label=\"Select ChatGPT model\"]'),"
+            "no_challenge:!document.querySelector('#challenge-form,#cf-challenge-running,iframe[src*=\"challenges.cloudflare.com\"]')};}"
         )
-        if not await wait_dom(self, predicate, timeout=30):
-            raise RuntimeError("Requested conversation or its editable composer not confirmed")
+
+    async def navigate_conversation(self, conversation_id: str) -> None:
+        """Reuse only a verified idle conversation; otherwise verify navigation."""
+        from .dom_wait import wait_dom
+        from .model_modes import ID_RE
+        if not isinstance(conversation_id,str) or not ID_RE.fullmatch(conversation_id):
+            raise ValueError("Invalid conversation ID")
+        started = time.monotonic()
+        self._current_conv_id = None
+        probe = self._conversation_readiness_probe(conversation_id)
+        state = await self._js_strict("(" + probe + ")()", timeout=5)
+        reuse = isinstance(state,dict) and state.get("route") is True
+        if not reuse:
+            old_document = await self._js_strict("performance.timeOrigin")
+            url = f"https://chatgpt.com/c/{conversation_id}"
+            nav = await self._cdp("Page.navigate", {"url": url}, _retry=False)
+            if "error" in nav or nav.get("result", {}).get("errorText"):
+                raise RuntimeError("Browser navigation failed")
+            probe = self._conversation_readiness_probe(conversation_id, old_document)
+        required = ("route","document_ready","document_changed","editor_present","editor_editable",
+                    "editor_empty","history_visible","idle","signed_in","no_challenge")
+        predicate = "()=>{const s=(" + probe + ")();return " + "&&".join("s."+k+"===true" for k in required) + ";}"
+        if not (reuse and all(state.get(k) is True for k in required)):
+            if not await wait_dom(self, predicate, timeout=30):
+                state = await self._js_strict("(" + probe + ")()", timeout=3)
+                failed = [k for k in required if not isinstance(state,dict) or state.get(k) is not True]
+                logger.warning("Conversation readiness failed: %s", ",".join(failed) or "unstable")
+                raise RuntimeError("Conversation readiness failed: " + (", ".join(failed) or "unstable"))
         if not self._is_url_at_conversation(await self._js_strict("location.href"), conversation_id):
             raise RuntimeError("Requested conversation displaced")
         self._current_conv_id = conversation_id
-        logger.info("Conversation ready in %.3fs (no full-load wait)",time.monotonic()-started)
+        logger.info("Conversation ready in %.3fs (reused=%s)",time.monotonic()-started,reuse)
 
     @staticmethod
     def _is_url_at_conversation(url: str, conversation_id: str) -> bool:
@@ -1398,7 +1423,7 @@ class CDPDriver:
             parsed = urllib.parse.urlparse(url)
         except ValueError:
             return False
-        if "chatgpt.com" not in (parsed.netloc or "").lower():
+        if parsed.scheme != "https" or parsed.netloc.lower() != "chatgpt.com":
             return False
         parts = [p for p in parsed.path.split("/") if p]
         # Find the ("c", conversation_id) adjacent pair — the conversation
