@@ -1,97 +1,94 @@
 # Kestrel
 
-**Kestrel is a Chromium/CDP-based Web2API project. Its final goal is a reliable, OpenAI-compatible API for authorized browser-based web-service integrations, using the browser as the backend rather than a local inference model.**
+**Chromium/CDP-based Web2API with bounded asynchronous dispatch, conversation affinity, and structured latency diagnostics.**
 
-Kestrel is an independent evolution of Web2API focused on reliability, session isolation, latency and resource efficiency. V10 is a historical performance reference. Kestrel is not Qwen, Ollama or a replacement for Chromium with a locally hosted language model.
+Kestrel is an independent evolution of Web2API, not a local inference engine. Use supported provider APIs for production model workloads and only use browser integrations where the destination explicitly authorizes the intended automation. Respect authentication, access controls, quotas, and rate limits.
 
-## Current status (2026-12-06)
+## Status — 0.4.25 (2026-12-06)
 
 | Component | Status |
 | --- | --- |
-| Operational 0.4.19-lab | Existing browser runtime; previously observed healthy |
-| 0.4.24 | Source-only, unvalidated owned Chromium fixture candidate |
-| V10 | Unchanged |
-| Integration of 0.4.24 with legacy Web2API | Pending |
-| Real model responses through the new engine | Not implemented or verified |
-| Build, deployment and new tests for 0.4.24 | Not performed |
+| Shared async dispatcher and dynamic pool | Implemented and regression tested |
+| Single-driver async admission | Available; legacy route retained |
+| Experimental owned-page pool | Integrated; one authenticated principal, bounded to two workers |
+| Conversation affinity | Verified in earlier live samples and fixture tests |
+| Conversation preload and five-minute idle retention | Implemented; readiness and reuse measured |
+| Foreground input coordination | Implemented; two recent equivalent-request tests succeeded sequentially |
+| Event-driven Send readiness | Implemented and tested in isolated Chromium |
+| Real parallel throughput with current code | Not established; equivalent new requests serialize |
+| Request-to-Send target below 2 seconds | Not yet achieved in live observations |
+| Isolated fixture | Deterministic local HTML, no external model or account |
 
-The main branch contains the new owned-fixture engine and preserves the legacy source. It is not a claim that the legacy runtime builds the deployed 0.4.19 image or that 0.4.24 is a production replacement. The deployed containers have not been changed by this source update.
+The runtime is an experimental integration, not a production-ready guarantee. Browser account access alone does not establish authorization for automated use. Deployment observations and historical snapshots are recorded separately from repeatable fixture results.
 
-The 0.4.24 service creates a fresh temporary Chromium profile and loads a local HTML fixture. It produces deterministic fixture responses, not language-model output. This fixture is a development and validation step, **not the final product**.
-
-## Target architecture
+## Architecture
 
 ```mermaid
 flowchart TD
-    A[OpenAI-compatible Web2API] --> B[Authentication and admission control]
-    B --> C[Async Dispatcher]
-    C --> D[Bounded workers and per-session ordering]
-    D --> E[Session Manager]
-    E --> F[Browser Pool and context ownership]
-    F --> G[Chromium / CDP]
-    G --> H[Authorized web-service adapter]
-    H --> I[JSON / SSE response]
-    F --- J[Warm preparation and resource limits]
-    C --- K[Structured metrics and error handling]
+    A[Authenticated API request] --> B[Bounded async dispatcher]
+    B --> C[Session ordering and resource admission]
+    C --> D[Owned page pool]
+    D --> E[Target ownership and readiness checks]
+    E --> F[Browser input coordination]
+    F --> G[Authorized destination adapter]
+    G --> H[Response observation and JSON or SSE]
+    D --- I[Conversation affinity and idle expiry]
+    B --- J[Sanitized metrics and error handling]
 ```
 
-This is the target architecture. The owned fixture implements several of these components in isolation; a production adapter is not yet integrated.
+The original login target is excluded from pool leases. Owned pages in the experimental REST pool share a single profile, not separate identities. Equivalent new requests and messages in the same conversation remain serialized. Uncertain submissions are not automatically replayed. Account guards and circuit breakers stop unsafe admissions. Pressure hysteresis bounds resource use; active leases are not evicted. The isolated fixture has its own temporary browser profile and request identity registry, and never invokes an external model.
 
-### Engineering objectives
-
-- Preserve Chromium/CDP as the browser backend; use only destinations that explicitly permit the intended automation.
-- Provide independent bounded workers, backpressure, cancellation and per-conversation ordering.
-- Reuse valid session-owned pages; expire idle sessions after a configurable TTL (default 300 seconds), never evicting active leases.
-- Bound browser contexts and warm spares using resource pressure; preserve readiness and ownership checks.
-- Support incremental SSE with separate first-content and first-write timing, no duplicated deltas, and correct termination.
-- Respect authentication, access controls, provider quotas and rate limits. Do not retry an uncertain submission automatically.
-- Record structured phase timing and sanitized errors without credentials, cookies, tokens or private conversation content.
-- Preserve Git history and rollback options. Measure real improvements before claiming performance gains.
-
-## What is in 0.4.24
+## Source layout
 
 | Path | Purpose |
 | --- | --- |
-| `labs/owned_async/engine.py` | Bounded async dispatch, job timing and cancellation |
-| `labs/owned_async/dynamic_pool.py` | Context lifecycle, TTL, memory pressure and warm spare scheduling |
-| `labs/owned_async/browser.py` | Local Chromium fixture adapter, readiness checks and incremental output |
-| `labs/owned_async/local_pipe.py` | Async CDP pipe, bounded commands and failure handling |
-| `labs/owned_async/idempotency.py` | Bounded in-process duplicate-request registry |
-| `labs/owned_async/memory_budget.py` | cgroup memory accounting |
-| `labs/owned_async/service_0424.py` | Authenticated loopback fixture HTTP/JSON/SSE service |
-| `labs/owned_async/test_*.py` | Local test sources; not rerun for 0.4.24 |
-| `Dockerfile.owned-0424` | Independent fixture image and health check |
-| `chatgpt_web2api/` | Legacy Web2API source, not replaced by the fixture |
+| `chatgpt_web2api/async_dispatch.py` | Bounded dispatcher, cancellation and session ordering |
+| `chatgpt_web2api/dynamic_pool.py` | Owned leases, FIFO allocation, retention, verified cleanup |
+| `chatgpt_web2api/pool_scaling.py` | Resource-aware capacity planning |
+| `chatgpt_web2api/rest_driver_queue.py` | Single-driver asynchronous admission |
+| `chatgpt_web2api/rest_owned_pool.py` | Experimental REST pool, affinity, readiness and foreground coordination |
+| `chatgpt_web2api/dom_wait.py` | Bounded event-driven readiness observation |
+| `chatgpt_web2api/chatgpt_dom.py` | Composer verification and single-click submission |
+| `chatgpt_web2api/kestrel.py` | Request-level timing and authenticated metrics |
+| `labs/owned_async/` | Network-isolated Chromium fixture, duplicate-request registry and tests |
+| `labs/owned_async/benchmark_session_isolation.py` | Reproducible paired session benchmark |
 
-## Configuration
+## Configuration and operational boundaries
 
-Defaults for the isolated fixture candidate, not operational performance measurements:
+The default legacy execution route is retained. The source also contains an opt-in single-driver queue and experimental pool; see the engineering notes for scope and known limitations. Experimental settings are not permission to bypass provider controls. The pool supports a single authenticated API principal, at most two workers, bounded admission, 300-second idle retention and resource pressure thresholds of 80% / 65%. Retention is best-effort: an idle page may be reclaimed earlier under demand or resource pressure.
 
-| Setting (KESTREL_ prefix) | Default |
-| --- | --- |
-| WORKERS | 2 |
-| QUEUE_LIMIT | 8 |
-| MAX_TABS | 4 |
-| SESSION_TTL | 300 s |
-| WARM_SPARES | 1 |
-| WARM_DELAY | 0.8 s |
-| MEMORY_HIGH | 0.8 |
-| QUEUE_TIMEOUT | 15 s |
-| POOL_TIMEOUT | 15 s |
-| ATTACH_TIMEOUT | 5 s |
-| NAVIGATION_TIMEOUT | 10 s |
-| VALIDATION_TIMEOUT | 3 s |
-| SUBMISSION_TIMEOUT | 3 s |
-| FIRST_CONTENT_TIMEOUT | 3 s |
-| COMPLETION_TIMEOUT | 5 s |
-| WRITE_TIMEOUT | 5 s |
-| LOG_LEVEL | INFO |
+The fixture uses the `KESTREL_` settings described in its [release notes](labs/owned_async/RELEASE-0424.md). Fixture identity, idempotency and resource controls are distinct from production authorization. The current account cooldown and fixture duplicate registry are process-local, not distributed or durable.
 
-See the [release notes](labs/owned_async/RELEASE-0424.md) for the complete configuration, key-file handling, isolated deployment, deferred validation, and rollback instructions.
+## Validation
 
-## Build and validate the owned fixture
+Latest regression suites: **151 passing tests** (119 REST and 32 owned-fixture), one skipped. The paired benchmark was run in a disposable, network-disabled Chromium container after both synthetic contexts were ready.
 
-These commands are provided for future approved validation; they have not been executed for 0.4.24.
+| Isolated paired benchmark | Shared session | Independent sessions |
+| --- | ---: | ---: |
+| Median two-operation wall time | 606.028 ms | 354.914 ms |
+| Peak workers / leased contexts | 1 / 1 | 2 / 2 |
+| Successful measured operations | 6 / 6 | 6 / 6 |
+
+The benchmark also completed two warmups, rejected a duplicate request ID with HTTP 409, created exactly two contexts, and performed no evictions during measurements. The independent-session median was 41.4% shorter. These are deterministic fixture operations, not real model response times.
+
+A separate synthetic delayed-button experiment measured 317.729 ms median polling versus 137.732 ms event-driven readiness and click. Five verified foreground reuses had a 16.916 ms median with no additional tab switches.
+
+### Recent operational observations
+
+| Measurement | Observed value |
+| --- | ---: |
+| Single new request, total | 10.343 s |
+| Single new request, request-to-Send | 3.888 s |
+| Two equivalent new requests, wall time with two ready pages | 19.997 s |
+| Second request, dispatcher wait | 10.245 s |
+| Second request, page acquisition | 0.612 ms |
+| Peak workers for equivalent requests | 1 |
+
+Both equivalent requests returned correct responses in that sample. This is serialized execution, not a successful live parallel benchmark. The earlier 37.127-second sample had a 13.618-second acquisition delay for the second request; the samples started with different available-page states. Do not attribute the entire difference to source changes. The below-two-second live target remains open.
+
+## Reproduce the isolated tests
+
+Build the fixture image using its documented dependencies, then run with networking disabled. No production browser profile, credentials, or remote URL is needed.
 
 ```sh
 docker build -f Dockerfile.owned-0424 -t kestrel-owned:0.4.24 .
@@ -100,37 +97,35 @@ docker run --rm --network none --memory 768m --cpus 1.5 \
   -m unittest discover -s labs/owned_async -p 'test_*.py'
 ```
 
-The fixture service binds to loopback and uses a separate temporary profile. Follow the isolated deployment instructions in the release notes; do not mount a production browser profile, publish its endpoint or use the fixture with untrusted remote pages. The fixture accepts only the `owned-fixture` model identifier. It is not a full implementation of the OpenAI API.
+From a compatible local development image containing Chromium and the Python dependencies, run the current checkout's benchmark:
 
-## Historical evidence (not 0.4.24 results)
+```sh
+docker run --rm --network none --memory 768m --cpus 1.5 \
+  -v "$PWD:/lab:ro" -w /lab --entrypoint python YOUR_LOCAL_TEST_IMAGE \
+  -m labs.owned_async.benchmark_session_isolation
+```
 
-| Measurement | Previously reported value |
-| --- | --- |
-| 0.4.19 independent response | 35.388 s / 37.622 s |
-| 0.4.19 navigation | Approximately 25.4–26.5 s |
-| 0.4.19 operational memory | Approximately 696 MiB |
-| Previous owned fixture, new conversation | 3.002 s |
-| Previous owned fixture, continuation | 0.942 s |
-| Previous owned fixture, peak memory | 496 MiB |
-| Previous owned fixture tests / requests | 26 / 36 successful |
+Replace `YOUR_LOCAL_TEST_IMAGE` with the compatible local image name. The benchmark uses a temporary profile, fixed local HTML, and an ephemeral fixture key; it does not call an external service. For setup details see the [owned fixture documentation](labs/owned_async/README.md).
 
-Fixture timings are not real model response timings, and historical observations are not equivalent controlled benchmarks. No new benchmark, model request, test, build or deployment was performed for 0.4.24. Historical reports remain available in Git history and repository documentation.
+## Diagnostics
+
+Authenticated metrics distinguish `dispatcher_wait_ms`, `pool_acquire_ms`, `post_pool_queue_ms`, `foreground_activation_ms`, `send_ready_ms`, `send_dispatch_ms` and `request_to_send_ms`. The legacy `queue_ms` is inclusive and must not be added to its constituent waits. The dispatcher also reports blocked session jobs, eligible sessions, idle owned tabs, preparation state, resource pressure, and guard status. Sensitive prompt text, cookies and tokens should never be included in diagnostic reports.
 
 ## Remaining work
 
-- Reconcile operational source and repository source. The earlier comparison found 29 identical, 13 different and 3 absent top-level Python modules relative to the 0.4.22 base.
-- Validate the candidate in the network-isolated owned fixture; verify ordering, cancellation, ownership, expiry, SSE, resource pressure and error handling.
-- Integrate the reusable engine with a supported, explicitly authorized destination and review its authentication, privacy and quota semantics before deployment.
-- Complete multi-principal authorization, persistent idempotency if required, transport recovery, adaptive CPU-based sizing and recovery telemetry. The existing fixture supports one authenticated principal and in-memory state.
-- Confirm compatibility with the legacy runtime before replacing any operational container. Maintain a rollback path and publish measured results only after approved validation.
+- Validate current behavior across authorized destinations and controlled workloads.
+- Keep same-conversation ordering, duplicate protection and bounded admission intact.
+- Establish reproducible end-to-end live latency distributions where automation is explicitly permitted; the current small samples cannot establish stable throughput.
+- Improve fault-injection coverage, durable idempotency where appropriate, and operational recovery.
+- Reconcile source, reproducible image builds and deployment artifacts. In-place runtime patches require a separate image rebuild to survive container recreation.
 
 ## Documentation
 
-- [0.4.24 release and deployment notes](labs/owned_async/RELEASE-0424.md)
-- [Changelog](CHANGELOG.md)
+- [0.4.25 owned REST pool engineering history](docs/0.4.25-owned-driver-pool.md)
+- [0.4.25 initial single-driver admission integration](docs/0.4.25-async-driver-integration.md)
+- [0.4.24 fixture release notes](labs/owned_async/RELEASE-0424.md)
 - [Owned async fixture](labs/owned_async/README.md)
-- [0.4.22 historical fixture report](labs/owned_async/REPORT-0422.md)
-- [0.4.19 handoff](docs/0.4.19-lab-handoff.md)
+- [Changelog](CHANGELOG.md)
 - [Engineering notes](KESTREL.md)
 
-The project goal is Web2API, not local model inference. The current fixture is an intentionally isolated development environment; final operational integration remains outstanding.
+Historical documents describe the state at their respective measurement dates; the status and validation sections above summarize the current source.

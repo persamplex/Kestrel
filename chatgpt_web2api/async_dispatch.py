@@ -154,7 +154,9 @@ class Dispatcher:
         return dict(max_workers=self.workers,min_workers=self.min_workers,
                     target_workers=self.target_workers(),active_workers=len(self.active),
                     peak_active_workers=self.peak_active_workers,queue_depth=len(self.pending),
-                    queue_limit=self.queue_limit,worker_pressure=self.pressure)
+                    queue_limit=self.queue_limit,worker_pressure=self.pressure,
+                    blocked_session_jobs=sum(j.session in self.active for j in self.pending),
+                    eligible_session_count=len({j.session for j in self.pending if j.session not in self.active}))
 
     def _eligible(self):
         return next((j for j in self.pending if j.session not in self.active),None)

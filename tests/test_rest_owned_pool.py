@@ -173,6 +173,60 @@ class OwnedPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(metrics["dispatcher"]["foreground_activations"],2)
         self.assertFalse(self.api._async_queue.browser.foreground.lock.locked())
 
+    async def test_same_new_request_wait_is_distinct_from_pool_wait(self):
+        self.gate=asyncio.Event()
+        a=asyncio.create_task(self.post("same fixture question"))
+        try:
+            await self.wait_calls(1)
+            b=asyncio.create_task(self.post("same fixture question"))
+            async with asyncio.timeout(2):
+                while self.api._async_queue.engine.status()["blocked_session_jobs"]!=1:
+                    await asyncio.sleep(.005)
+            self.assertEqual(self.peak,1)
+            self.assertEqual(len(self.calls),1)
+            self.assertEqual(self.api._async_queue.status()["eligible_session_count"],0)
+        finally:
+            self.gate.set()
+        try:
+            ra,rb=await asyncio.gather(a,b)
+            self.assertEqual((ra.status,rb.status),(200,200))
+            self.assertEqual(self.peak,1)
+            m=await (await self.client.get("/metrics",headers={"Authorization":"Bearer fixture-key"})).json()
+            for field in ("dispatcher_wait_ms","pool_acquire_ms","post_pool_queue_ms"):
+                self.assertIn(field,m["success_latency"])
+            self.assertEqual(m["dispatcher"]["blocked_session_jobs"],0)
+            self.assertEqual(m["dispatcher"]["pool_waiting_requests"],0)
+        finally:
+            await asyncio.gather(a,b,return_exceptions=True)
+
+    async def test_same_content_independent_known_conversations_fixture(self):
+        other=str(uuid.uuid4())
+        self.gate=asyncio.Event()
+        a=asyncio.create_task(self.post("same fixture question",CID))
+        b=asyncio.create_task(self.post("same fixture question",other))
+        try:
+            await self.wait_calls(2)
+            self.assertEqual(self.peak,2)
+            self.assertEqual(len({x[0] for x in self.calls}),2)
+            self.assertEqual(self.api._async_queue.status()["leased_tabs"],2)
+        finally:
+            self.gate.set()
+            ra,rb=await asyncio.gather(a,b)
+        self.assertEqual((ra.status,rb.status),(200,200))
+        self.assertEqual((await ra.json())["conversation_id"],CID)
+        self.assertEqual((await rb.json())["conversation_id"],other)
+
+    async def test_foreground_reuses_verified_actual_focus(self):
+        d=self.drivers[0]
+        self.focused=d.target_id
+        d._activation_fails=True
+        gate=self.api._async_queue.browser.foreground
+        async with gate.scope(d) as lease:
+            await lease.verify()
+            self.assertEqual(gate.focus_reuses,1)
+        self.assertFalse(gate.lock.locked())
+        self.assertEqual(gate.failures,0)
+
     async def test_foreground_failure_releases_lock_without_send(self):
         for d in self.drivers:
             d._activation_fails=True

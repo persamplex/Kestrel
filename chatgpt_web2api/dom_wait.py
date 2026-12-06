@@ -17,6 +17,9 @@ def observer_expression(predicate, timeout_ms):
         clearInterval(fallback);
         removeEventListener('load', check, true);
         removeEventListener('resize', check);
+        removeEventListener('focus', check, true);
+        document.removeEventListener('visibilitychange', check);
+        removeEventListener('transitionend', check, true);
         resolve(value);
       };
       const check = () => {
@@ -27,6 +30,9 @@ def observer_expression(predicate, timeout_ms):
       observer.observe(document, {subtree:true,childList:true,attributes:true,characterData:true});
       addEventListener('load',check,true);
       addEventListener('resize',check);
+      addEventListener('focus',check,true);
+      document.addEventListener('visibilitychange',check);
+      addEventListener('transitionend',check,true);
       fallback = setInterval(check,250);
       deadline = setTimeout(()=>finish(false),""" + str(int(timeout_ms)) + """);
       check();

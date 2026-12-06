@@ -79,6 +79,46 @@ class Insert(unittest.IsolatedAsyncioTestCase):
             await dom.click_send()
         driver._cdp.assert_awaited_once()
 
+    async def test_send_waits_for_readiness_event_and_rechecks_coordinates(self):
+        from unittest.mock import patch
+        d=MagicMock()
+        d._foreground_lease=None
+        d._submission_guard=AsyncMock()
+        d._js_with_data_strict=AsyncMock(side_effect=[
+            '{"status":"send button absent, disabled, or covered"}',
+            '{"status":"ready","x":14,"y":22}'])
+        d._cdp=AsyncMock(return_value={})
+        with patch("chatgpt_web2api.dom_wait.wait_dom",new_callable=AsyncMock,return_value=True) as wait:
+            await ChatGPTDom(d).click_send()
+        wait.assert_awaited_once()
+        d._submission_guard.assert_awaited_once_with(d)
+        self.assertEqual(d._js_with_data_strict.await_count,2)
+        self.assertEqual(d._cdp.await_count,2)
+
+    async def test_send_timeout_does_not_click(self):
+        from unittest.mock import patch
+        from chatgpt_web2api.cdp_driver import SendReadinessError
+        d=MagicMock()
+        d._js_with_data_strict=AsyncMock(return_value='{"status":"send button absent, disabled, or covered"}')
+        d._cdp=AsyncMock()
+        with patch("chatgpt_web2api.dom_wait.wait_dom",new_callable=AsyncMock,return_value=False):
+            with self.assertRaises(SendReadinessError):
+                await ChatGPTDom(d).click_send()
+        d._cdp.assert_not_called()
+
+    async def test_send_readiness_lost_after_event_does_not_click(self):
+        from unittest.mock import patch
+        from chatgpt_web2api.cdp_driver import SendReadinessError
+        d=MagicMock()
+        d._foreground_lease=None
+        d._submission_guard=None
+        d._js_with_data_strict=AsyncMock(return_value='{"status":"send button absent, disabled, or covered"}')
+        d._cdp=AsyncMock()
+        with patch("chatgpt_web2api.dom_wait.wait_dom",new_callable=AsyncMock,return_value=True):
+            with self.assertRaises(SendReadinessError):
+                await ChatGPTDom(d).click_send()
+        d._cdp.assert_not_called()
+
     async def test_native_paste_with_text_or_attachment(self):
         from unittest.mock import patch
         from chatgpt_web2api.chatgpt_dom import ATTACHMENT_PROMPT

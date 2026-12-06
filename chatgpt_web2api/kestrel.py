@@ -100,6 +100,8 @@ class Runtime:
             pairs = {
                 "total_ms":("received","finished"),
                 "queue_ms":("queue_enter","local_lock"),
+                "dispatcher_wait_ms":("queue_enter","dispatcher_admitted"),
+                "post_pool_queue_ms":("pool_acquire_end","local_lock"),
                 "queue_timeout_ms":("queue_enter","queue_expired"),
                 "mutation_lock_ms":("local_lock","lock_acquired"),
                 "recovery_ms":("recovery_start","recovery_end"),
@@ -110,6 +112,12 @@ class Runtime:
                 "pool_acquire_ms":("pool_acquire_start","pool_acquire_end"),
                 "foreground_wait_ms":("foreground_wait_start","foreground_wait_end"),
                 "foreground_activation_ms":("foreground_wait_end","foreground_ready"),
+                "foreground_probe_ms":("foreground_probe_start","foreground_probe_end"),
+                "foreground_switch_ms":("foreground_switch_start","foreground_switch_end"),
+                "foreground_focus_ms":("foreground_focus_start","foreground_focus_end"),
+                "foreground_verify_ms":("foreground_verify_start","foreground_verify_end"),
+                "send_ready_ms":("send_ready_start","send_ready_end"),
+                "send_dispatch_ms":("send_dispatch_start","send_dispatch_end"),
                 "baseline_ms":("send_start","baseline_end"),
                 "listener_check_ms":("baseline_end","listener_check_end"),
                 "anchor_ms":("listener_check_end","anchor_end"),
@@ -144,7 +152,7 @@ class Runtime:
             return error
         successful = [s for s in self.samples if s["status"] == "200"]
         summary = {}
-        for k in ("total_ms","queue_ms","mutation_lock_ms","recovery_ms","navigation_ms","validation_ms","submit_ms","request_to_send_ms","pool_acquire_ms","foreground_wait_ms","foreground_activation_ms","baseline_ms","listener_check_ms","anchor_ms","composer_input_ms","guard_ms","send_click_ms","send_to_first_content_ms","ack_ms","ttft_ms","generation_observed_ms","completion_observed_ms","finalization_ms","observer_wait_ms","observer_total_ms","post_ack_ms","cdp_calls"):
+        for k in ("total_ms","queue_ms","dispatcher_wait_ms","post_pool_queue_ms","mutation_lock_ms","recovery_ms","navigation_ms","validation_ms","submit_ms","request_to_send_ms","pool_acquire_ms","foreground_wait_ms","foreground_activation_ms","foreground_probe_ms","foreground_switch_ms","foreground_focus_ms","foreground_verify_ms","send_ready_ms","send_dispatch_ms","baseline_ms","listener_check_ms","anchor_ms","composer_input_ms","guard_ms","send_click_ms","send_to_first_content_ms","ack_ms","ttft_ms","generation_observed_ms","completion_observed_ms","finalization_ms","observer_wait_ms","observer_total_ms","post_ack_ms","cdp_calls"):
             values = sorted(s[k] for s in successful if k in s)
             if values:
                 summary[k] = {"n":len(values),"p50":values[math.ceil(.5*len(values))-1],"p95":values[math.ceil(.95*len(values))-1]}

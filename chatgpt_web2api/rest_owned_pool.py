@@ -131,6 +131,7 @@ class ForegroundGate:
         self.guard = guard
         self.lock = asyncio.Lock()
         self.activations = 0
+        self.focus_reuses = 0
         self.failures = 0
 
     @asynccontextmanager
@@ -150,13 +151,28 @@ class ForegroundGate:
                 self.guard.check()
                 if not driver.has_owned_target or not driver.target_id:
                     raise ForegroundUnavailable("Owned foreground target required")
-                reply = await driver._cdp("Page.bringToFront", {}, timeout=3, _retry=False)
-                if "error" in reply:
-                    raise ForegroundUnavailable("Browser rejected tab activation")
-                if not await wait_dom(driver, "()=>"+self.FOCUSED, timeout=3):
-                    raise ForegroundUnavailable("Owned tab could not gain foreground focus")
+                # Reuse the actual foreground only after a fresh observation.
+                # This is not a cached focus assumption or an emulation override.
+                mark("foreground_probe_start")
+                focused = await driver._js_strict(self.FOCUSED, timeout=3)
+                mark("foreground_probe_end")
+                mark("foreground_switch_start")
+                if focused is not True:
+                    reply = await driver._cdp("Page.bringToFront", {}, timeout=3, _retry=False)
+                    if "error" in reply:
+                        raise ForegroundUnavailable("Browser rejected tab activation")
+                mark("foreground_switch_end")
+                mark("foreground_focus_start")
+                if focused is not True:
+                    if not await wait_dom(driver, "()=>"+self.FOCUSED, timeout=3):
+                        raise ForegroundUnavailable("Owned tab could not gain foreground focus")
+                mark("foreground_focus_end")
+                mark("foreground_verify_start")
                 await lease.verify()
+                mark("foreground_verify_end")
                 self.activations += 1
+                if focused is True:
+                    self.focus_reuses += 1
                 driver._foreground_lease = lease
                 mark("foreground_ready")
             except Exception:
@@ -315,11 +331,16 @@ class RestOwnedPool:
             "leased_tabs": len(self.pool.leased),
             "peak_leased_tabs": self.pool.peak_leased,
             "warm_spares": len(self.pool.spares),
+            "idle_owned_tabs": len(set(self.pool.owners) - self.pool.leased - self.pool.retiring),
+            "pool_waiting_requests": sum(self.pool.waiters.values()),
+            "pool_preparing": self.pool.creating,
+            "pool_retiring_tabs": len(self.pool.retiring),
             "idle_ttl_seconds": self.pool.idle_seconds,
             "prepared_conversations": self.prepared_conversations,
             "prepare_reuses": self.prepare_reuses,
             "prepare_errors": self.prepare_errors,
             "foreground_activations": self.browser.foreground.activations,
+            "foreground_focus_reuses": self.browser.foreground.focus_reuses,
             "foreground_failures": self.browser.foreground.failures,
             "affinity_bindings": self.affinity_bindings,
             "affinity_reuses": self.affinity_reuses,
@@ -485,6 +506,7 @@ class RestOwnedPool:
         mark("queue_enter")
 
         async def run(job):
+            mark("dispatcher_admitted")
             if (error := self.guard_response()) is not None:
                 return error
             remaining = self.runtime.queue_seconds - (time.monotonic() - job.created)

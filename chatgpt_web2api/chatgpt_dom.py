@@ -77,7 +77,6 @@ SEND_BUTTON_FALLBACK_SELECTOR = selectors()["send"]["test_id"]
 # tight for back-to-back same-tab sends and surfaced as intermittent
 # "no send button" 500s. 10s covers observed reset times without hanging
 # indefinitely on a genuinely broken composer.
-SEND_BUTTON_POLL_INTERVAL_S = 0.3
 SEND_BUTTON_POLL_MAX_WAIT_S = 10.0
 
 
@@ -510,6 +509,8 @@ class ChatGPTDom:
     async def click_send(self) -> None:
         """Dispatch a single click at the visible composer send button."""
         from .cdp_driver import SendReadinessError
+        from .dom_wait import wait_dom
+        from .kestrel import mark
 
         d = self._driver
         probe = """(() => {
@@ -543,16 +544,31 @@ class ChatGPTDom:
             "submit": selectors()["send"]["form_submit"],
         }
         probe_started = time.monotonic()
-        deadline = time.monotonic() + SEND_BUTTON_POLL_MAX_WAIT_S
-        while True:
-            state = json.loads(await d._js_with_data_strict(probe, locator_data))
-            if state["status"] == "ready":
-                break
-            if time.monotonic() >= deadline:
+        mark("send_ready_start")
+        deadline = probe_started + SEND_BUTTON_POLL_MAX_WAIT_S
+        # Fast path is a fresh hit-test. For delayed readiness, observe the
+        # same predicate without mutating the page, then re-read coordinates.
+        state = json.loads(await d._js_with_data_strict(probe, locator_data, timeout=3))
+        if state["status"] != "ready":
+            predicate = ("()=>{const __D="+json.dumps(locator_data)+
+                         ";return JSON.parse("+probe+").status==='ready';}")
+            remaining = deadline - time.monotonic()
+            ready = remaining > 0 and await wait_dom(d, predicate, timeout=remaining)
+            if ready:
+                # A guard must still pass after a delayed wait. No replay if
+                # dispatch later fails or its outcome is uncertain.
+                foreground = getattr(d, "_foreground_lease", None)
+                if foreground is not None:
+                    await foreground.verify()
+                elif getattr(d, "_submission_guard", None) is not None:
+                    await d._submission_guard(d)
+                state = json.loads(await d._js_with_data_strict(probe, locator_data, timeout=3))
+            if not ready or state["status"] != "ready":
                 if d._breakers:
                     d._breakers.record_failure(BreakerKind.COMPOSER_SEND_READINESS)
-                raise SendReadinessError(state["status"])
-            await asyncio.sleep(SEND_BUTTON_POLL_INTERVAL_S)
+                raise SendReadinessError(state["status"] if not ready else "Send readiness changed")
+        mark("send_ready_end")
+        mark("send_dispatch_start")
 
         import os
         if os.getenv("W2A_TIMING_PROFILE","0") == "1":
@@ -562,6 +578,7 @@ class ChatGPTDom:
             started=time.monotonic()
             if await activate_if_supported(d,locator_data):
                 logger.info("V9 DOM function activated in %.3fs",time.monotonic()-started)
+                mark("send_dispatch_end")
                 return
             logger.info("V9 DOM function unsupported; using existing UI path")
         if os.getenv("W2A_STANDARD_SUBMIT","0") == "1":
@@ -569,6 +586,7 @@ class ChatGPTDom:
             started=time.monotonic()
             if await submit_if_supported(d,locator_data):
                 logger.info("V9 standard form submit dispatched in %.3fs",time.monotonic()-started)
+                mark("send_dispatch_end")
                 return
             logger.info("V9 native submit unsupported; using existing UI path")
         for event, buttons in (("mousePressed", 1), ("mouseReleased", 0)):
@@ -578,6 +596,7 @@ class ChatGPTDom:
             }, _retry=False)
             if "error" in result:
                 raise SendReadinessError(f"Chrome rejected send click ({event})")
+        mark("send_dispatch_end")
         logger.info("Send click dispatched (revision 8)")
 
     # ── Rate-limit popup ──────────────────────────────────────
