@@ -13,9 +13,10 @@ TEMPORARY = """[...document.querySelectorAll('button')].find(e=>e.getClientRects
 
 def blank_predicate(temporary, document):
     editor = visible_editor(json.dumps(selectors()["composer"]["editor"]+", "+selectors()["composer"]["fallback"]))
+    document_check = "" if document is None else "||performance.timeOrigin!=="+json.dumps(document)
     return (
         "()=>{const u=new URL(location.href);"
-        f"if(u.origin!=='https://chatgpt.com'||u.pathname!=='/'||performance.timeOrigin!=={json.dumps(document)})return false;"
+        f"if(u.origin!=='https://chatgpt.com'||u.pathname!=='/'{document_check})return false;"
         f"if((u.searchParams.get('temporary-chat')==='true')!=={json.dumps(temporary)})return false;"
         f"const e={editor};"
         "return !!e && !e.matches(':disabled,[aria-disabled=true],[readonly]')"
@@ -90,14 +91,23 @@ async def navigate_fresh(driver, temporary):
     started=time.monotonic()
     try:
         # Never act on a challenge, login page, foreign origin or active generation.
-        eligible=await driver._js_strict(
-            "location.origin==='https://chatgpt.com' && !document.querySelector('[data-testid=stop-button]')"
-            " && !!document.querySelector('button[aria-label=\"Select ChatGPT model\"]')",timeout=3)
-        if eligible is not True:
+        # Eligibility, document identity and desired blank state are read in
+        # the same snapshot. No navigation or draft mutation occurs here.
+        initial=await driver._js_strict(
+            "(()=>{const eligible=location.origin==='https://chatgpt.com'"
+            "&&!document.querySelector('[data-testid=stop-button],#challenge-form,#cf-challenge-running,iframe[src*=\"challenges.cloudflare.com\"]')"
+            "&&!!document.querySelector('button[aria-label=\"Select ChatGPT model\"]');"
+            "return {eligible,document:performance.timeOrigin,blank:eligible&&("
+            +blank_predicate(temporary,None)+")()};})()",timeout=3)
+        if not isinstance(initial,dict) or initial.get("eligible") is not True:
             return False
-        doc=await driver._js_strict("performance.timeOrigin",timeout=3)
-        if not isinstance(doc,(int,float)):
+        doc=initial.get("document")
+        if type(doc) not in (int,float):
             return False
+        if initial.get("blank") is True:
+            driver._current_conv_id=None
+            logger.info("SPA fresh navigation reused verified blank document in %.3fs",time.monotonic()-started)
+            return True
         normal=blank_predicate(False,doc)
         desired=blank_predicate(temporary,doc)
         # A normal home page can restore a saved draft. It is not send-ready,
@@ -148,3 +158,52 @@ async def navigate_fresh(driver, temporary):
     except Exception as exc:
         logger.info("SPA navigation unavailable (%s); full navigation fallback",type(exc).__name__)
         return False
+
+
+# Use only the observed public, unscoped navigation controls. Select an
+# enabled, hit-tested element in the same JS snapshot as its single click.
+RECYCLE_NEW_CHAT = """(()=>{const u=new URL(location.href);
+ if(u.origin!=='https://chatgpt.com'||document.querySelector('[data-testid=stop-button],#challenge-form,#cf-challenge-running,iframe[src*="challenges.cloudflare.com"]'))return 'unsafe';
+ const candidates=[...document.querySelectorAll('button[aria-label="New chat"]'),
+   ...[...document.querySelectorAll('button,a')].filter(e=>e.innerText.trim()==='New chat'),
+   ...document.querySelectorAll('a[aria-label="Home"][href="/"]')];
+ for(const e of candidates){
+   if(!e.isConnected||e.matches(':disabled,[aria-disabled=true]')||e.closest('[inert]'))continue;
+   const r=e.getBoundingClientRect();
+   if(!r.width||!r.height||getComputedStyle(e).visibility!=='visible'||!e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)))continue;
+   e.click(); return 'activated';
+ }
+ return 'unavailable';})()"""
+
+async def navigate_recycle_home(driver,identity_check):
+    """Single public navigation action; never submit or replay a message."""
+    from .draft_recovery import draft_probe
+    identity_check()
+    reply=await driver._cdp("Runtime.evaluate",{"expression":RECYCLE_NEW_CHAT,
+          "returnByValue":True,"awaitPromise":False,"timeout":3000},timeout=4,_retry=False)
+    if "error" in reply or reply.get("result",{}).get("exceptionDetails"):
+        raise RuntimeError("Recycle navigation outcome uncertain")
+    action=reply.get("result",{}).get("result",{}).get("value")
+    identity_check()
+    if action not in ("activated","unavailable","unsafe"):
+        raise RuntimeError("Recycle navigation outcome unknown")
+    if action=="unsafe":
+        raise RuntimeError("Recycle navigation refused unsafe state")
+    if action=="unavailable":
+        logger.info("Recycle SPA control unavailable")
+        return False
+    ready="()=>("+blank_predicate(False,None)+")()||!!("+draft_probe(False)+")()"
+    if await wait_dom(driver,ready,timeout=8):
+        identity_check()
+        logger.info("Recycle SPA landing verified")
+        return True
+    identity_check()
+    flags=await driver._js_strict("(()=>({home:location.origin==='https://chatgpt.com'&&location.pathname==='/',idle:!document.querySelector('[data-testid=stop-button]'),document_ready:document.readyState==='complete'}))()",timeout=3)
+    if isinstance(flags,dict) and flags.get("home") is True and flags.get("idle") is True:
+        if await wait_dom(driver,ready,timeout=3):
+            identity_check()
+            logger.info("Recycle SPA landing verified after hydration")
+            return True
+    identity_check()
+    logger.info("Recycle SPA landing not verified: home=%s idle=%s",bool(isinstance(flags,dict) and flags.get("home")),bool(isinstance(flags,dict) and flags.get("idle")))
+    return False

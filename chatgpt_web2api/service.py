@@ -97,8 +97,22 @@ class Service:
 
         self._print_banner()
 
-        # 4. Wait for shutdown signal
-        await self._shutdown_event.wait()
+        # 4. Wait for shutdown signal. In the persistent-login container, a
+        # fatal pool failure is repaired only by a drained process shutdown.
+        # The existing container supervisor then restarts the browser/profile.
+        from .rest_owned_pool import RestOwnedPool
+        monitor=None
+        if isinstance(self._server._async_queue,RestOwnedPool) and os.getenv("W2A_EXISTING_TARGET"):
+            from pathlib import Path
+            from .pool_supervisor import watch_fatal_pool
+            budget_path=Path(cfg.chrome.user_data_dir).parent / ".login" / "pool-restart-budget.json"
+            monitor=asyncio.create_task(watch_fatal_pool(self._server._async_queue,budget_path,self.request_shutdown))
+        try:
+            await self._shutdown_event.wait()
+        finally:
+            if monitor is not None:
+                monitor.cancel()
+                await asyncio.gather(monitor,return_exceptions=True)
 
     async def _wait_for_login(self, timeout: int = 300) -> None:
         """Wait for the user to log into ChatGPT in the Chrome window."""

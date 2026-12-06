@@ -65,10 +65,43 @@ def archive(text, temporary, root=Path("/data/.draft-recovery"), *, paragraphs=N
         os.close(dirfd)
 
 
-async def recover_plain_draft(driver, temporary):
+_UNREAD = object()
+
+
+async def inspect_fresh_or_draft(driver, temporary):
+    """Inspect a clean blank page or the existing narrowly scoped draft contract.
+
+    A blank fast path must not treat a file, rich editor content or a challenge
+    as an empty composer. Return no account details or other conversation data.
+    """
+    editor = visible_editor(json.dumps(selectors()["composer"]["editor"] + ", " + selectors()["composer"]["fallback"]))
+    blank = blank_predicate(temporary, None)
+    expression = (
+        "(()=>{const e="+editor+";const f=e?.closest('form');"
+        "const signed=!!document.querySelector('button[aria-label=\"Select ChatGPT model\"]');"
+        "const clean=!!e&&!!f&&!e.closest('[inert]')&&!e.querySelector('img,video,a,button,[contenteditable=false]')"
+        "&&![...f.querySelectorAll('input[type=file]')].some(n=>n.files?.length)"
+        "&&!f.querySelector('[data-testid*=attachment],[data-testid*=file-preview]');"
+        "const noChallenge=!document.querySelector('#challenge-form,#cf-challenge-running,iframe[src*=\"challenges.cloudflare.com\"]');"
+        "const ready=signed&&noChallenge&&clean&&("+blank+")();"
+        "return {heap:performance.memory?.usedJSHeapSize??null,blank:ready,draft:ready?null:("+draft_probe(temporary)+")()};})()"
+    )
+    state = await driver._js_strict(expression, timeout=3)
+    if not isinstance(state,dict) or type(state.get("blank")) is not bool:
+        return None
+    heap=state.pop("heap",None)
+    if type(heap) in (int,float) and 0<=heap<2**53:
+        driver._renderer_heap_estimate=int(heap)
+    return state
+
+
+async def recover_plain_draft(driver, temporary, *, snapshot=_UNREAD, identity_check=None):
     if not enabled():
         return False
-    snapshot = await driver._js_strict("(" + draft_probe(temporary) + ")()", timeout=3)
+    if snapshot is _UNREAD:
+        snapshot = await driver._js_strict("(" + draft_probe(temporary) + ")()", timeout=3)
+    if identity_check is not None:
+        identity_check()
     if not isinstance(snapshot, dict):
         return False
     text, document = snapshot.get("text"), snapshot.get("document")
@@ -94,7 +127,11 @@ async def recover_plain_draft(driver, temporary):
     exact = "const p=(" + probe + ")();if(!p||p.text!==" + json.dumps(text) + extra + ")return false;const e=" + editor + ";"
     if await driver._js_strict("(()=>{" + exact + "e.focus();return document.activeElement===e;})()", timeout=3) is not True:
         return False
+    if identity_check is not None:
+        identity_check()
     for kind in ("rawKeyDown", "keyUp"):
+        if identity_check is not None:
+            identity_check()
         response = await driver._cdp("Input.dispatchKeyEvent", {"type":kind,"key":"a","code":"KeyA","windowsVirtualKeyCode":65,"modifiers":2}, timeout=3, _retry=False)
         if "error" in response:
             return False
@@ -112,11 +149,34 @@ async def recover_plain_draft(driver, temporary):
         )
     if await driver._js_strict("(()=>{" + exact + selection + "})()", timeout=3) is not True:
         return False
+    if identity_check is not None:
+        identity_check()
     for kind in ("rawKeyDown", "keyUp"):
+        if identity_check is not None:
+            identity_check()
         response = await driver._cdp("Input.dispatchKeyEvent", {"type":kind,"key":"Backspace","code":"Backspace","windowsVirtualKeyCode":8}, timeout=3, _retry=False)
         if "error" in response:
             return False
     if await wait_dom(driver, blank_predicate(temporary, document), 3):
+        if identity_check is not None:
+            identity_check()
         logger.info("Archived plain draft and verified empty fresh composer")
         return True
     return False
+
+
+def readiness_flags_expression():
+    editor=visible_editor(json.dumps(selectors()["composer"]["editor"]+", "+selectors()["composer"]["fallback"]))
+    return ("(()=>{const e="+editor+";const f=e?.closest('form');"
+        "return {home:location.origin==='https://chatgpt.com'&&location.pathname==='/',"
+        "normal_mode:new URL(location.href).searchParams.get('temporary-chat')!=='true',"
+        "signed:!!document.querySelector('button[aria-label=\"Select ChatGPT model\"]'),"
+        "editor:!!e,editable:!!e&&(e.isContentEditable||e.tagName==='TEXTAREA'),form:!!f,"
+        "empty:!!e&&!(e.value||e.textContent||'').trim(),"
+        "enabled:!!e&&!e.matches(':disabled,[aria-disabled=true],[readonly]'),"
+        "no_turns:!document.querySelector('[data-turn-key],[data-message-author-role=user],[data-message-author-role=assistant]'),"
+        "idle:!document.querySelector('[data-testid=stop-button]'),"
+        "no_rich:!!e&&!e.querySelector('img,video,a,button,[contenteditable=false]'),"
+        "no_inert:!!e&&!e.closest('[inert]'),"
+        "no_files:!!f&&![...f.querySelectorAll('input[type=file]')].some(n=>n.files?.length)&&!f.querySelector('[data-testid*=attachment],[data-testid*=file-preview]'),"
+        "no_challenge:!document.querySelector('#challenge-form,#cf-challenge-running,iframe[src*=\"challenges.cloudflare.com\"]')}})()")

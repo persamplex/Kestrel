@@ -4,20 +4,22 @@
 
 Kestrel is an independent evolution of Web2API, not a local inference engine. Use supported provider APIs for production model workloads and only use browser integrations where the destination explicitly authorizes the intended automation. Respect authentication, access controls, quotas, and rate limits.
 
-## Status — 0.4.25 / Update 10 (2026-12-06)
+## Status — 0.4.25 / Update 15.1 (2026-12-06)
 
 | Component | Status |
 | --- | --- |
-| Bounded dispatcher and dynamic owned-page pool | Implemented; regression tested |
-| Conversation affinity and preload | Verified; same-conversation continuation reuses the owned page when available |
-| Update 09: event-driven DOM readiness | Conditional clicks, observed model/privacy state and bounded send acknowledgment |
-| Update 10: background UI execution | Opt-in target-scoped focus emulation; physical foreground coordination remains the default |
-| Independent two-worker operation | Successful operator-reported live pair: two overlapping background leases, zero physical foreground activations |
-| Conversation continuity | Successful new/follow-up pair: same conversation ID and verified context |
-| Request-to-Send target below 2 seconds | Not yet achieved in the reported live samples |
-| Validation | 164 passing tests, 1 skipped; isolated Chromium fixture observations and small deployment samples |
+| Bounded dispatcher and dynamic owned-page pool | Up to two workers, four owned tabs, adaptive recycling and resource-aware admission |
+| Conversation isolation | Verified fresh composer, owned target checks, same-session serialization, no uncertain-send replay |
+| Stage deadlines and recovery | Independent acquisition, navigation, validation, input, send and finalization budgets; no fixed generation deadline in the owned REST pool |
+| Tab recycling | Same-target full navigation, bounded recovery and quarantine; no assumption that SPA route changes clear old turns |
+| Health and metrics | Authenticated liveness/readiness, starvation/timeout degradation, operation-level resource observations |
+| Chat Completions | Explicit text-only JSON/SSE subset; unsupported parameters rejected |
+| Latest operator-reported live sample | 10/10 HTTP 200, 10/10 correct answers, zero pool acquisition timeouts; 117.578 s across five paired rounds |
+| Validation | 188 REST tests passed, one skipped; 32 owned-fixture tests passed; 17 isolated Chromium checks passed |
 
-Experimental integration, not a production-ready guarantee. Browser account access alone does not establish authorization for automation. Use supported provider APIs for production model workloads. Only exercise browser integrations where explicitly authorized; preserve authentication, quota, rate-limit and access controls.
+**Experimental integration; not a production-ready guarantee.** The latest sample reached 100% success, but one acquisition took 19.951 s against a 20 s deadline, two tabs were evicted under pressure, and reserve capacity temporarily reached zero. Longer authorized load, SSE, continuation and fault-recovery validation remain necessary. Use supported provider APIs for production model workloads. Browser account access alone does not establish authorization for automation.
+
+See [Update 15.1 engineering and validation notes](docs/update15.md) and [sanitized benchmark observations](benchmarks/update15/observations.json).
 
 ## Update 09 and Update 10
 
@@ -60,7 +62,7 @@ The original login target is excluded from pool leases. Owned pages share a sing
 
 ## Configuration and operational boundaries
 
-The default legacy execution route is retained. The source also contains an opt-in single-driver queue and experimental pool; see the engineering notes for scope and known limitations. Experimental settings are not permission to bypass provider controls. The pool supports a single authenticated API principal, at most two workers, bounded admission, 300-second idle retention and resource pressure thresholds of 80% / 65%. Retention is best-effort: an idle page may be reclaimed earlier under demand or resource pressure.
+The default legacy execution route is retained. The source also contains an opt-in single-driver queue and experimental pool; see the engineering notes for scope and known limitations. Experimental settings are not permission to bypass provider controls. The pool supports a single authenticated API principal, at most two workers, up to four owned pages and bounded admission. In the background recycling mode, idle affinity is best-effort: an owned tab may be safely reset to a verified blank page or reclaimed under critical pressure. The non-recycling path retains the 300-second idle expiry. Current pool pressure thresholds are 80% / 75%, with critical protection at 90%; see the Update 15.1 notes for worker admission and maintenance details.
 
 The opt-in background mode is selected through the existing deployment configuration; the default is still physical foreground coordination. A session or ownership change invalidates a background lease rather than silently switching tabs. See the [Update 10 notes](docs/update10.md) for mode semantics, failure handling and metrics.
 
@@ -68,7 +70,7 @@ The fixture uses the `KESTREL_` settings described in its [release notes](labs/o
 
 ## Validation
 
-Latest regression suites: **164 passing tests** (132 REST and 32 owned-fixture), one skipped. The new background-gate tests exercise independent leases, invalid ownership, socket replacement and rejection paths. The paired benchmark was run in a disposable, network-disabled Chromium container after both synthetic contexts were ready.
+Current source validation: **220 passing unit tests** (188 REST and 32 owned-fixture), one skipped, plus 17 standalone Chromium checks. The following fixture and deployment measurements are historical Update 09/10 observations. They are not measurements of Update 15.1. The paired fixture benchmark used a disposable, network-disabled Chromium container.
 
 | Isolated paired benchmark | Shared session | Independent sessions |
 | --- | ---: | ---: |
@@ -80,7 +82,7 @@ The benchmark also completed two warmups, rejected a duplicate request ID with H
 
 A separate synthetic delayed-button experiment measured 317.729 ms median polling versus 137.732 ms event-driven readiness and click. Five verified foreground reuses had a 16.916 ms median with no additional tab switches.
 
-### Observed deployment benchmarks (2026-12-06)
+### Historical Update 09/10 deployment benchmarks (2026-12-06)
 
 Two independent requests were issued with two already-ready owned pages for each update. Both completed correctly in each run, with distinct conversations.
 
@@ -147,7 +149,9 @@ Replace `YOUR_LOCAL_TEST_IMAGE` with the compatible local image name. The benchm
 
 ## Diagnostics
 
-Update 10 reports `ui_execution_mode`, `background_activations`, `peak_background_leases`, `active_background_leases`, physical `foreground_activations`, and per-method CDP timing aggregates. In background mode, the retained `foreground_hold_ms` metric describes the duration of a target-scoped UI lease rather than time holding a global foreground lock. The reported `foreground_wait_ms` likewise measures lease admission, not physical focus contention.
+Update 15.1 adds `runtime_revision`, `maintenance_parallel_limit`, `cpu_utilization_ratio`, `capacity_degraded`, `warm_starvation_seconds`, quarantine and recycling counters, per-operation container resource deltas and estimated renderer JS heap. Container resource deltas are not measurements of exclusive per-tab RSS or CPU.
+
+Update 10 introduced `ui_execution_mode`, `background_activations`, `peak_background_leases`, `active_background_leases`, physical `foreground_activations`, and per-method CDP timing aggregates. In background mode, the retained `foreground_hold_ms` metric describes the duration of a target-scoped UI lease rather than time holding a global foreground lock. The reported `foreground_wait_ms` likewise measures lease admission, not physical focus contention.
 
 
 Authenticated metrics distinguish `dispatcher_wait_ms`, `pool_acquire_ms`, `post_pool_queue_ms`, `foreground_activation_ms`, `send_ready_ms`, `send_dispatch_ms` and `request_to_send_ms`. The legacy `queue_ms` is inclusive and must not be added to its constituent waits. The dispatcher also reports blocked session jobs, eligible sessions, idle owned tabs, preparation state, resource pressure, and guard status. Sensitive prompt text, cookies and tokens should never be included in diagnostic reports.
@@ -158,10 +162,13 @@ Authenticated metrics distinguish `dispatcher_wait_ms`, `pool_acquire_ms`, `post
 - Keep same-conversation ordering, duplicate protection and bounded admission intact.
 - Establish reproducible end-to-end live latency distributions where automation is explicitly permitted; the current small samples cannot establish stable throughput.
 - Improve fault-injection coverage, durable idempotency where appropriate, and operational recovery.
-- Validate clean image builds and deployment artifacts. The source now includes the runtime changes through Update 10; the existing deployment image has not been rebuilt by this source publication.
+- Validate clean builds and deployment/rollback on a separate authorized environment; the running deployment has not been recreated for this publication.
+- Reduce recycling latency and maintenance-limit oscillation without weakening readiness or account guards.
+- Validate sustained load, SSE, long responses, continuation and recovery in authorized live testing; the ten-request sample is not a production SLA.
 
 ## Documentation
 
+- [Update 15.1 engineering notes, validation and image build](docs/update15.md)
 - [Update 09/10 engineering notes and observed benchmarks](docs/update10.md)
 
 - [0.4.25 owned REST pool engineering history](docs/0.4.25-owned-driver-pool.md)

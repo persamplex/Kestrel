@@ -1,9 +1,11 @@
-FROM chatgpt-web2api:v10-queue-fast-20261205
+ARG KESTREL_BASE_IMAGE=chatgpt-web2api:v10-queue-fast-20261205
+FROM ${KESTREL_BASE_IMAGE}
 USER root
 WORKDIR /app
 COPY chatgpt_web2api /app/chatgpt_web2api
 COPY labs/owned_async/ /app/labs/owned_async/
 COPY pyproject.toml README.md /app/
 ENV PYTHONPATH=/app KESTREL_MAX_INFLIGHT=8 KESTREL_QUEUE_SECONDS=30
-LABEL org.opencontainers.image.title="Web2API Kestrel" org.opencontainers.image.version="0.4.25"
+LABEL org.opencontainers.image.title="Web2API Kestrel" org.opencontainers.image.version="0.4.25" \
+      org.kestrel.runtime.revision="15.1"
 USER web2api

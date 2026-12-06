@@ -547,6 +547,21 @@ class ChatGPTDom:
         probe_started = time.monotonic()
         mark("send_ready_start")
         deadline = probe_started + SEND_BUTTON_POLL_MAX_WAIT_S
+        # The owned background path already ran the live submission guard.
+        # Combine hit-testing and the single activation in one CDP command.
+        # "unsupported" proves no click occurred; uncertain results raise.
+        import os
+        from .rest_owned_pool import BackgroundLease
+        foreground=getattr(d,"_foreground_lease",None)
+        if os.getenv("W2A_DOM_FUNCTION_SEND","0")=="1" and isinstance(foreground,BackgroundLease):
+            from .dom_function_submit import activate_if_supported
+            foreground.assert_identity()
+            mark("send_ready_end")
+            mark("send_dispatch_start")
+            if await activate_if_supported(d,locator_data):
+                mark("send_dispatch_end")
+                return
+            await foreground.verify()
         # Fast path is a fresh hit-test. For delayed readiness, observe the
         # same predicate without mutating the page, then re-read coordinates.
         state = json.loads(await d._js_with_data_strict(probe, locator_data, timeout=3))
@@ -568,8 +583,8 @@ class ChatGPTDom:
                 if d._breakers:
                     d._breakers.record_failure(BreakerKind.COMPOSER_SEND_READINESS)
                 raise SendReadinessError(state["status"] if not ready else "Send readiness changed")
-        mark("send_ready_end")
-        mark("send_dispatch_start")
+        mark("send_ready_end",replace=True)
+        mark("send_dispatch_start",replace=True)
 
         import os
         if os.getenv("W2A_TIMING_PROFILE","0") == "1":

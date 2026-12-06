@@ -22,6 +22,7 @@ import uuid
 
 from aiohttp import web
 from .kestrel import Runtime, QueueDeadline, queue_slot, mark, active_trace
+from .stage_deadline import StageDeadline, stage_deadline
 
 from .breakers import BreakerKind, BreakerRegistry, CircuitOpenError
 from .cdp_driver import (
@@ -125,6 +126,9 @@ class APIServer:
         if self._async_queue:
             self.app.cleanup_ctx.append(self._async_queue.lifecycle)
         self.app.router.add_get("/v1/models", self._handle_models)
+        self.app.router.add_get("/v1/models/{model}", self._handle_model)
+        self.app.router.add_get("/live", self._handle_live)
+        self.app.router.add_get("/ready", self._handle_ready)
         self.app.router.add_get("/v1/projects", self._handle_projects)
         self.app.router.add_get("/health", self._handle_health)
         self.app.router.add_get("/", self._handle_health)
@@ -237,7 +241,7 @@ class APIServer:
             for value in keys
         ):
             return web.json_response(
-                {"error": {"message": "Invalid API key", "type": "auth_error"}},
+                {"error": {"message": "Invalid API key", "type": "invalid_request_error","param":None,"code":"invalid_api_key"}},
                 status=401,
             )
         return None
@@ -314,7 +318,7 @@ class APIServer:
         open_kinds = [k.value for k in BreakerKind if self._breakers.is_open(k)]
 
         pool_status = self._async_queue.health() if hasattr(self._async_queue, "health") else None
-        if pool_status is not None and not pool_status["ready"] and status in ("starting", "healthy"):
+        if pool_status is not None and (not pool_status["ready"] or pool_status.get("capacity_degraded")) and status in ("starting", "healthy"):
             status = "degraded"
         return web.json_response(
             {
@@ -343,6 +347,31 @@ class APIServer:
         return web.json_response({"object":"list","data":[
             {"id":m,"object":"model","created":1700000000,"owned_by":"chatgpt-web"}
             for m in MODEL_IDS]})
+
+    async def _handle_live(self, request):
+        if err:=self._check_auth(request):
+            return err
+        return web.json_response({"live":True})
+
+    async def _handle_ready(self, request):
+        if err:=self._check_auth(request):
+            return err
+        ready=bool(self._driver.is_connected and self._breakers.first_open() is None
+                   and (not hasattr(self._async_queue,"is_ready") or self._async_queue.is_ready()))
+        pool=self._async_queue.health() if hasattr(self._async_queue,"health") else None
+        new_ready=ready and (pool is None or pool.get("ready_for_new_chat",ready))
+        accepting=bool(self._driver.is_connected and self._breakers.first_open() is None and (pool is None or pool.get("accepting_requests",ready)) and self._kestrel.inflight<self._kestrel.limit)
+        return web.json_response({"ready":new_ready,"accepting_requests":accepting,
+                                  "ready_for_new_chat":new_ready},status=200 if accepting and new_ready else 503)
+
+    async def _handle_model(self, request):
+        if err:=self._check_auth(request):
+            return err
+        from .model_modes import MODEL_IDS
+        model=next((m for m in MODEL_IDS if m.lower()==request.match_info["model"].lower()),None)
+        if model is None:
+            return web.json_response({"error":{"message":"Model not found","type":"invalid_request_error","param":"model","code":"model_not_found"}},status=404)
+        return web.json_response({"id":model,"object":"model","created":1700000000,"owned_by":"chatgpt-web"})
 
     async def _handle_projects(self, request: web.Request) -> web.Response:
         if err := self._check_auth(request):
@@ -374,6 +403,9 @@ class APIServer:
 
         if not isinstance(body, dict):
             return web.json_response({"error":{"message":"Request body must be an object","type":"invalid_request_error"}}, status=400)
+        from .api_contract import validate_chat
+        if (error := validate_chat(body)) is not None:
+            return error
         messages = body.get("messages", [])
         if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
             return web.json_response({"error":{"message":"messages must be an array of objects","type":"invalid_request_error"}},status=400)
@@ -413,7 +445,6 @@ class APIServer:
         system_parts = []
         conversation_lines = []
         user_msg_count = 0
-        MAX_HISTORY_TURNS = 10  # Cap to avoid textarea overflow
 
         for msg in messages:
             role = msg.get("role", "")
@@ -425,7 +456,7 @@ class APIServer:
             else:
                 content = str(content)
 
-            if role == "system":
+            if role in ("system","developer"):
                 system_parts.append(content)
             elif role == "user":
                 conversation_lines.append(f"[User]\n{content}")
@@ -433,9 +464,8 @@ class APIServer:
             elif role == "assistant":
                 conversation_lines.append(f"[Assistant]\n{content}")
 
-        # Trim to last N turns if too many messages
-        if len(conversation_lines) > MAX_HISTORY_TURNS * 2:
-            conversation_lines = conversation_lines[-(MAX_HISTORY_TURNS * 2) :]
+        # Do not silently drop prior messages. The request size and composer
+        # deadlines bound the supported text-only input path.
 
         # Verify at least one user message exists
         if user_msg_count == 0:
@@ -452,7 +482,7 @@ class APIServer:
 
         model_slug = "gpt-6.2-thinking" if effort != "instant" else "gpt-6.2"
         response_model = model
-        timeout = self._config.server.request_timeout
+        timeout = None if self._internal_worker else self._config.server.request_timeout
 
         logger.info(
             "Request #%d: model=%s->%s conv=%s project=%s stream=%s message_chars=%d",
@@ -498,7 +528,11 @@ class APIServer:
             if self._async_queue or self._internal_worker:
                 trace = active_trace.get()
                 if trace is not None:
-                    queue_seconds -= time.monotonic() - trace["marks"]["queue_enter"]
+                    # Owned-pool acquisition has its own bounded deadline.
+                    # Do not charge it again against the local queue budget.
+                    marks = trace["marks"]
+                    local_start = marks.get("pool_acquire_end", marks["queue_enter"]) if self._internal_worker else marks["queue_enter"]
+                    queue_seconds -= time.monotonic() - local_start
                 if queue_seconds <= 0:
                     mark("queue_expired")
                     raise QueueDeadline("Local request queue deadline exceeded; message not submitted")
@@ -537,22 +571,24 @@ class APIServer:
                                 await ui_stack.enter_async_context(self._foreground_gate.scope(self._driver))
                             # No implicit conversation sharing between API requests.
                             mark("recovery_start")
-                            await self._recovery.prepare()
+                            async with stage_deadline("recovery",15):
+                                await self._recovery.prepare()
                             mark("recovery_end")
                             mark("navigation_start")
                             nav_started = time.monotonic()
-                            if temporary:
-                                if not await self._warm_state.consume(self._driver,effort):
-                                    await self._driver.navigate_new_chat(temporary=True)
+                            async with stage_deadline("navigation",35):
+                                if temporary:
+                                    if not await self._warm_state.consume(self._driver,effort):
+                                        await self._driver.navigate_new_chat(temporary=True)
+                                    else:
+                                        logger.info("Smart warm view validated; navigation reused")
+                                elif conversation_id:
+                                    self._warm_state.invalidate()
+                                    await self._driver.navigate_conversation(conversation_id)
                                 else:
-                                    logger.info("Smart warm view validated; navigation reused")
-                            elif conversation_id:
-                                self._warm_state.invalidate()
-                                await self._driver.navigate_conversation(conversation_id)
-                            else:
-                                self._warm_state.invalidate()
-                                await self._driver.navigate_new_chat(gizmo_id=project_id)
-                                self._last_project_id = project_id
+                                    self._warm_state.invalidate()
+                                    await self._driver.navigate_new_chat(gizmo_id=project_id)
+                                    self._last_project_id = project_id
 
                             mark("navigation_end")
                             logger.info("Pre-send navigation %.3fs",time.monotonic()-nav_started)
@@ -562,9 +598,10 @@ class APIServer:
                             controls = UI(self._driver)
                             mark("validation_start")
                             mode_started = time.monotonic()
-                            await controls.set_effort(effort)
-                            if temporary:
-                                await controls.unpersonalized()
+                            async with stage_deadline("validation",12):
+                                await controls.set_effort(effort)
+                                if temporary:
+                                    await controls.unpersonalized()
                             mark("validation_end")
                             logger.info("Pre-send mode/privacy %.3fs",time.monotonic()-mode_started)
                             if conversation_id:
@@ -644,6 +681,9 @@ class APIServer:
             code = "model_picker_unavailable" if isinstance(exc, ModelPickerUnavailable) else "foreground_unavailable"
             return web.json_response({"error":{"message":str(exc),"code":code,
                 "type":"server_error","message_submitted":False}},status=503)
+        if isinstance(exc, TimeoutError):
+            stage=exc.stage if isinstance(exc,StageDeadline) else "browser_command"
+            return web.json_response({"error":{"message":"Internal browser stage deadline exceeded","type":"server_error","param":None,"code":"stage_timeout","stage":stage}},status=504,headers={"x-should-retry":"false"})
         if isinstance(exc, QueueDeadline):
             return web.json_response({"error":{"message":str(exc),"code":"queue_timeout","type":"server_error"}},status=503)
         if isinstance(exc, ModeUnavailable):
@@ -750,6 +790,7 @@ class APIServer:
 
         async def _send_and_collect() -> str:
             collected = []
+            terminal=False
             async for chunk in self._driver.send_and_stream(
                 text, timeout=timeout, budgets=budgets, model=backend_model,
             ):
@@ -757,6 +798,12 @@ class APIServer:
                     mark("first_content")
                     mark("last_content", replace=True)
                     collected.append(chunk.delta)
+                if chunk.finish_reason:
+                    if chunk.finish_reason!="stop":
+                        raise RuntimeError("Unexpected terminal reason")
+                    terminal=True
+            if not terminal:
+                raise RuntimeError("Response ended without verified completion")
             return "".join(collected)
 
         full_text = await _send_and_collect()
@@ -781,7 +828,7 @@ class APIServer:
                         "finish_reason": "stop",
                     }
                 ],
-                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                # The UI does not expose authoritative token usage. Omit rather than fabricate.
             }
         )
 
@@ -860,9 +907,9 @@ class APIServer:
         )
 
         try:
-            async for chunk in self._driver.send_and_stream(
-                text, timeout=timeout, budgets=budgets, model=backend_model,
-            ):
+            terminal=False
+            source=self._driver.send_and_stream(text,timeout=timeout,budgets=budgets,model=backend_model)
+            async for chunk in self._stream_keepalive(resp,source):
                 if chunk.delta:
                     mark("first_content")
                     mark("last_content", replace=True)
@@ -883,6 +930,9 @@ class APIServer:
                         },
                     )
                 if chunk.finish_reason:
+                    if chunk.finish_reason!="stop":
+                        raise RuntimeError("Unexpected terminal reason")
+                    terminal=True
                     from .model_modes import public_conversation_id
                     conv_id = public_conversation_id(model, self._driver._current_conv_id)
                     self._last_conv_id = conv_id
@@ -902,103 +952,65 @@ class APIServer:
                             ],
                         },
                     )
-        except RateLimitError as e:
-            if self._rate_guard is not None and not getattr(e, "local_cooldown", False):
-                self._rate_guard.note_rate_limit(e.retry_after)
-            resp["send_failed"] = True
-            resp["rate_limit_retry_after"] = e.retry_after
-            # Mid-stream throttle (rare after pre-flight). Status is locked at
-            # 200, so we can't upgrade to 429; surface as an inline error chunk
-            # with a recognizable marker so clients can detect it.
-            logger.warning("Mid-stream rate limit: %s", e)
-            await self._send_sse(
-                resp,
-                {
-                    "id": cid,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {
-                                "content": f"\n\n[Error: rate_limit_exceeded — retry in {e.retry_after}s]"
-                            },
-                            "finish_reason": "error",
-                        }
-                    ],
-                },
-            )
-        except AuthExpiredError:
-            if self._rate_guard is not None:
-                self._rate_guard.block_auth()
-            resp["send_failed"] = True
-            # Session expired mid-stream (status locked at 200). Surface with a
-            # recognizable marker so clients can prompt re-login.
-            logger.warning("Mid-stream auth expiry")
-            await self._send_sse(
-                resp,
-                {
-                    "id": cid,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {"content": "\n\n[Error: auth_expired — re-login required]"},
-                            "finish_reason": "error",
-                        }
-                    ],
-                },
-            )
-        except GenerationStuckError as e:
-            resp["send_failed"] = True
-            # Generation stalled mid-stream (status locked at 200). Surface the
-            # phase + duration so the client can decide whether to retry.
-            logger.warning("Mid-stream generation stuck: %s", e)
-            await self._send_sse(
-                resp,
-                {
-                    "id": cid,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {
-                                "content": f"\n\n[Error: generation_stuck — stalled in {e.phase} for {e.stalled_for_s:.0f}s]"
-                            },
-                            "finish_reason": "error",
-                        }
-                    ],
-                },
-            )
+            if not terminal:
+                raise RuntimeError("Response ended without verified completion")
+        except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+            resp["send_failed"]=True
+            raise
         except Exception as e:
-            resp["send_failed"] = True
-            logger.error("Stream error: %s", e)
-            await self._send_sse(
-                resp,
-                {
-                    "id": cid,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {"content": f"\n\n[Error: {e}]"},
-                            "finish_reason": "error",
-                        }
-                    ],
-                },
-            )
-
-        await resp.write(b"data: [DONE]\n\n")
+            resp["send_failed"]=True
+            if isinstance(e,RateLimitError):
+                if self._rate_guard is not None and not getattr(e,"local_cooldown",False):
+                    self._rate_guard.note_rate_limit(e.retry_after)
+                resp["rate_limit_retry_after"]=e.retry_after
+            if isinstance(e,AuthExpiredError) and self._rate_guard is not None:
+                self._rate_guard.block_auth()
+            # Status was already committed; surface an SSE error object instead
+            # of pretending it is assistant content or emitting a success marker.
+            logger.warning("Stream failed: %s",type(e).__name__)
+            error=self._error_response(e)
+            payload=json.loads(error.text)
+            if error.status>=500:
+                payload["error"]["message"]="Browser response could not be completed; do not automatically resubmit"
+            await self._send_sse(resp,payload)
+        if not resp.get("send_failed",False):
+            await resp.write(b"data: [DONE]\n\n")
         await resp.write_eof()
         return resp
 
     @staticmethod
+    async def _stream_keepalive(resp,source,interval=15):
+        queue=asyncio.Queue(maxsize=1)
+        async def produce():
+            try:
+                async for chunk in source:
+                    await queue.put((True,chunk))
+            except Exception as exc:
+                await queue.put((False,exc))
+            else:
+                await queue.put((False,None))
+        producer=asyncio.create_task(produce())
+        try:
+            while True:
+                try:
+                    ok,value=await asyncio.wait_for(queue.get(),interval)
+                except TimeoutError:
+                    async with stage_deadline("stream_write",10):
+                        await resp.write(b": keepalive\n\n")
+                    continue
+                if ok:
+                    yield value
+                elif value is None:
+                    return
+                else:
+                    raise value
+        finally:
+            if not producer.done():
+                producer.cancel()
+            await asyncio.gather(producer,return_exceptions=True)
+            await source.aclose()
+
+    @staticmethod
     async def _send_sse(resp: web.StreamResponse, data: dict) -> None:
-        await resp.write(f"data: {json.dumps(data)}\n\n".encode())
+        async with stage_deadline("stream_write",10):
+            await resp.write(f"data: {json.dumps(data)}\n\n".encode())

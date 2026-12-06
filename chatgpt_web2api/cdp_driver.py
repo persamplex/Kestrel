@@ -762,6 +762,10 @@ class CDPDriver:
                         logger.info("Re-finding tab: %s", self._target_id)
                 if not ws_url and self.tab_mode == "adopt":
                     ws_url = self._adopt_existing_chatgpt_tab()
+                if not ws_url and self._owned_ui_prepare is not None:
+                    # Pool workers must never replace a target underneath an
+                    # in-flight lease; the pool verifies cleanup and replaces it.
+                    raise OwnedTabRequiredError("Owned worker target disappeared")
                 if not ws_url:
                     logger.info("No reusable tab — creating new one")
                     try:
@@ -1196,14 +1200,54 @@ class CDPDriver:
 
     # ── Navigation ────────────────────────────────────────────
 
-    async def navigate_new_chat(self, gizmo_id: str = None, *, temporary: bool = False, force_full: bool = False) -> None:
+    async def navigate_new_chat(self, gizmo_id: str = None, *, temporary: bool = False, force_full: bool = False, maintenance: bool = False) -> None:
         """Navigate to a fresh chat. Optionally scope to a project gizmo."""
         import os
-        from .draft_recovery import enabled as draft_recovery_enabled, draft_probe, recover_plain_draft
+        from .draft_recovery import (enabled as draft_recovery_enabled, draft_probe,
+                                     recover_plain_draft, inspect_fresh_or_draft)
+        from .kestrel import measure_phase, mark_label
         recover_draft = not gizmo_id and draft_recovery_enabled()
         if recover_draft and not force_full:
-            if await recover_plain_draft(self, temporary):
+            lease = getattr(self, "_foreground_lease", None)
+            identity_check = getattr(lease, "assert_identity", None)
+            if identity_check is not None:
+                identity_check()
+            # Combine the archive eligibility and blank-view checks. A clean
+            # warm view avoids both the extra draft probe and SPA navigation.
+            if not temporary and os.getenv("W2A_SPA_NAVIGATION", "1") == "1":
+                with measure_phase("fresh_view_probe_ms"):
+                    state = await inspect_fresh_or_draft(self, False)
+                if identity_check is not None:
+                    identity_check()
+                if state is not None and state["blank"] is True:
+                    self._current_conv_id = None
+                    mark_label("fresh_view_path", "verified_blank")
+                    return
+            else:
+                state = None
+            with measure_phase("draft_recovery_ms"):
+                recovered = (await recover_plain_draft(self, temporary, identity_check=identity_check) if state is None
+                             else await recover_plain_draft(self, temporary, snapshot=state.get("draft"),
+                                                            identity_check=identity_check))
+            if recovered:
+                # The editor may briefly re-render after deleting a draft.
+                # Preserve all live identity, focus and account checks.
+                verify = getattr(lease, "verify", None)
+                if verify is not None:
+                    from .model_modes import ModeUnavailable
+                    deadline = time.monotonic() + 8
+                    while True:
+                        try:
+                            await verify()
+                            break
+                        except ModeUnavailable:
+                            if identity_check is not None:
+                                identity_check()
+                            if time.monotonic() >= deadline:
+                                raise
+                            await asyncio.sleep(.2)
                 self._current_conv_id = None
+                mark_label("fresh_view_path", "draft_recovered")
                 return
         if not force_full and not gizmo_id and os.getenv("W2A_SPA_NAVIGATION", "1") == "1":
             from .spa_navigation import navigate_fresh
@@ -1215,7 +1259,7 @@ class CDPDriver:
         elif gizmo_id:
             url = f"https://chatgpt.com/g/{gizmo_id}/project"
         else:
-            if self._existing_target and await self._blank_chat_ready():
+            if not maintenance and self._existing_target and await self._blank_chat_ready():
                 self._current_conv_id = None
                 return
             # The bare ``chatgpt.com/`` home shell renders only the hidden
@@ -1261,20 +1305,27 @@ class CDPDriver:
             "&& !(editor.value || editor.textContent || '').trim() "
             "&& !document.querySelector('[data-message-author-role=user]');})"
         )
+        if maintenance:
+            # The old document and every old turn must be gone. A
+            # coalesced observer lowers renderer work during hydration.
+            from .spa_navigation import blank_predicate
+            strict=blank_predicate(temporary,None)
+            predicate=("()=>performance.timeOrigin!=="+json.dumps(old_document)
+                       +"&&("+strict+")()")
         if recover_draft:
             candidate = draft_probe(temporary)
             ready_or_draft = (
                 "()=>(" + predicate + ")() || "
                 "(performance.timeOrigin!==" + json.dumps(old_document) + " && !!(" + candidate + ")())"
             )
-            if not await wait_dom(self, ready_or_draft, timeout=30):
+            if not await wait_dom(self, ready_or_draft, timeout=30, **({"coalesce":True} if maintenance else {})):
                 raise RuntimeError("Timed out waiting for a fresh chat composer")
             if await self._js_strict("(" + predicate + ")()", timeout=3) is not True:
-                if not await recover_plain_draft(self, temporary):
+                if not await recover_plain_draft(self, temporary,identity_check=getattr(getattr(self,"_foreground_lease",None),"assert_identity",None)):
                     raise RuntimeError("Fresh composer contains a draft that could not be safely recovered")
                 if await self._js_strict("(" + predicate + ")()", timeout=3) is not True:
                     raise RuntimeError("Fresh composer did not verify after draft recovery")
-        elif not await wait_dom(self, predicate, timeout=30):
+        elif not await wait_dom(self, predicate, timeout=30, **({"coalesce":True} if maintenance else {})):
             raise RuntimeError("Timed out waiting for a fresh chat composer")
         if temporary and not await self.on_temporary_page():
             raise RuntimeError("Temporary chat URL could not be confirmed")
@@ -1677,6 +1728,7 @@ class CDPDriver:
            terminal path — success, timeout, exception, cancellation).
         """
         from .kestrel import mark
+        from .stage_deadline import stage_deadline
         mark("send_start")
         from .identity_listener import hash_sent_text
         from .turn_anchor import TurnReconciliationError
@@ -1686,9 +1738,12 @@ class CDPDriver:
         # A1: count existing assistants BEFORE sending (fail-closed baseline).
         from .turn_dom import BASELINE
         # Capture route, turn keys and both counts in one atomic read.
-        combined = "JSON.stringify({...JSON.parse("+BASELINE+"), assistantCount:document.querySelectorAll('[data-message-author-role=assistant]').length,userCount:document.querySelectorAll('[data-message-author-role=user]').length})"
+        combined = "JSON.stringify({...JSON.parse("+BASELINE+"), assistantCount:document.querySelectorAll('[data-message-author-role=assistant]').length,userCount:document.querySelectorAll('[data-message-author-role=user]').length,heapBytes:performance.memory?.usedJSHeapSize??null})"
         dom_baseline = json.loads(await self._js_strict(combined))
         logger.info("Baseline captured: %d keyed turns", len(dom_baseline["keys"]))
+        heap=dom_baseline.pop("heapBytes",None)
+        if type(heap) in (int,float) and 0<=heap<2**53:
+            self._renderer_heap_estimate=int(heap)
         initial_count = dom_baseline.pop("assistantCount", None)
         user_count = dom_baseline.pop("userCount", None)
         if type(initial_count) is int and initial_count >= 0 and type(user_count) is int and user_count >= 0:
@@ -1709,7 +1764,8 @@ class CDPDriver:
         fallback_anchor = await self._capture_pre_send_fallback_anchor(text)
         mark("anchor_end")
         try:
-            submitted_text = await self.type_message(text)
+            async with stage_deadline("composer_input",10):
+                submitted_text = await self.type_message(text)
             mark("composer_input_end")
             if submitted_text is not None and submitted_text != text:
                 text = submitted_text
@@ -1728,32 +1784,44 @@ class CDPDriver:
             elif self._submission_guard is not None:
                 await self._submission_guard(self)
             mark("guard_end")
-            await self.click_send()
+            async with stage_deadline("send_dispatch",15):
+                await self.click_send()
             mark("submitted")
             if foreground is not None:
                 foreground.release()
 
             # A2 Step 6: wait for the IdentityListener to capture the UUID.
-            captured_uuid = None
-            if capture_scope is not None:
-                captured_uuid = await self._identity_listener.wait_for_captured_uuid(timeout=5.0)
+            async with stage_deadline("send_confirmation",15):
+                captured_uuid = None
+                from .kestrel import measure_phase, mark_label
+                if capture_scope is not None:
+                    with measure_phase("identity_wait_ms"):
+                        captured_uuid = await self._identity_listener.wait_for_captured_uuid(timeout=5.0)
+                if captured_uuid:
+                    mark_label("ack_source", "identity")
 
-            # A dispatched click is not an acknowledgment. A matching POST
-            # identity, observed DOM transition, or independently anchored
-            # new turn must confirm the send; unknown outcomes never replay.
-            acknowledged = None
-            if not captured_uuid:
-                try:
-                    acknowledged = await self._verify_send_acknowledged()
+                # A dispatched click is not an acknowledgment. A matching POST
+                # identity, observed DOM transition, or independently anchored
+                # new turn must confirm the send; unknown outcomes never replay.
+                acknowledged = None
+                if not captured_uuid:
+                    try:
+                        with measure_phase("dom_ack_wait_ms"):
+                            acknowledged = await self._verify_send_acknowledged()
+                        if acknowledged is True:
+                            mark_label("ack_source", "dom")
+                        else:
+                            from .turn_dom import probe
+                            with measure_phase("anchor_ack_probe_ms"):
+                                latest=json.loads(await self._js_strict(probe(dom_baseline,text,None),timeout=3))
+                            acknowledged=bool(latest.get("key")) and not latest.get("error")
+                            if acknowledged:
+                                mark_label("ack_source", "anchored_turn")
+                    except Exception as ack_err:
+                        logger.debug("Send acknowledgment probe failed: %s",type(ack_err).__name__)
+                        acknowledged=False
                     if acknowledged is not True:
-                        from .turn_dom import probe
-                        latest=json.loads(await self._js_strict(probe(dom_baseline,text,None),timeout=3))
-                        acknowledged=bool(latest.get("key")) and not latest.get("error")
-                except Exception as ack_err:
-                    logger.debug("Send acknowledgment probe failed: %s",type(ack_err).__name__)
-                    acknowledged=False
-                if acknowledged is not True:
-                    raise SendReadinessError("Send outcome unconfirmed; stopped without resubmitting.")
+                        raise SendReadinessError("Send outcome unconfirmed; stopped without resubmitting.")
 
             if captured_uuid or acknowledged is True:
                 if self._breakers:
@@ -1788,79 +1856,80 @@ class CDPDriver:
                 yield StreamChunk(delta="", finish_reason="stop")
                 return
 
-            # Wait for URL to become /c/{id}
-            conv_id = ""
-            for _ in range(30):
-                try:
-                    url = await self._js_strict("window.location.href")
-                except CDPJSError:
-                    await asyncio.sleep(0.5)
-                    continue
-                if "/c/" in url:
-                    conv_id = url.split("/c/")[1].split("/")[0].split("?")[0]
-                    break
-                await asyncio.sleep(0.5)
-
-            if conv_id:
-                logger.info("Conversation: %s", conv_id)
-                self._current_conv_id = conv_id
-                last_dom_text = self._completion.last_dom_text
-                had_non_text_content = self._completion.had_non_text_content
-                # A2: anchored final-text reconciliation. The selector resolves
-                # the terminal assistant text for THIS turn (by captured UUID
-                # or dual-anchor fallback); stale text from a prior turn is
-                # never accepted.
-                last_status = "not_ready"
-                last_diagnostic = {}
-                for _ in range(60):
-                    result = await self._fetch_text_for_turn(conv_id, turn_anchor)
-                    last_status = result.status
-                    last_diagnostic = result.diagnostic or {}
-                    if result.status == "matched" and result.text:
-                        if len(result.text) > len(last_dom_text):
-                            yield StreamChunk(delta=result.text[len(last_dom_text):])
-                            last_dom_text = result.text
+            async with stage_deadline("finalization",30):
+                # Wait for URL to become /c/{id}
+                conv_id = ""
+                for _ in range(30):
+                    try:
+                        url = await self._js_strict("window.location.href")
+                    except CDPJSError:
+                        await asyncio.sleep(0.5)
+                        continue
+                    if "/c/" in url:
+                        conv_id = url.split("/c/")[1].split("/")[0].split("?")[0]
                         break
-                    if result.status == "non_text":
-                        # P2.5 RCA fix: non_text is NOT terminal here. The backend
-                        # propagates intermediary nodes (reasoning_recap, thoughts,
-                        # model_editable_context) BEFORE the final text node.
-                        # Treating non_text as terminal caused an intermittent
-                        # race: the reconciliation saw the intermediaries,
-                        # concluded "non-text", and yielded the placeholder even
-                        # though the text node would appear within seconds.
-                        # Now: keep polling (like not_ready) — the text node may
-                        # still be propagating. Only after the loop exhausts do we
-                        # yield the placeholder.
-                        pass
-                    if result.status in ("ambiguous", "degraded_not_fresh", "fetch_failed"):
-                        # Keep polling — these may resolve as the backend settles.
-                        pass
-                    # not_ready → keep polling.
                     await asyncio.sleep(0.5)
-                else:
-                    # Loop exhausted without a text match.
-                    # If the last status was non_text (genuinely non-text
-                    # response after full polling), fall through to the
-                    # placeholder below. Otherwise raise a typed error.
-                    if last_status != "non_text":
-                        raise TurnReconciliationError(
-                            conversation_id=conv_id,
-                            anchor_mode=turn_anchor.mode,
-                            last_status=last_status,
-                            diagnostic={
-                                "captured_id": turn_anchor.captured_user_message_id,
-                                "had_non_text_content": had_non_text_content,
-                                "last_fetch_diagnostic": last_diagnostic,
-                            },
+
+                if conv_id:
+                    logger.info("Conversation: %s", conv_id)
+                    self._current_conv_id = conv_id
+                    last_dom_text = self._completion.last_dom_text
+                    had_non_text_content = self._completion.had_non_text_content
+                    # A2: anchored final-text reconciliation. The selector resolves
+                    # the terminal assistant text for THIS turn (by captured UUID
+                    # or dual-anchor fallback); stale text from a prior turn is
+                    # never accepted.
+                    last_status = "not_ready"
+                    last_diagnostic = {}
+                    for _ in range(60):
+                        result = await self._fetch_text_for_turn(conv_id, turn_anchor)
+                        last_status = result.status
+                        last_diagnostic = result.diagnostic or {}
+                        if result.status == "matched" and result.text:
+                            if len(result.text) > len(last_dom_text):
+                                yield StreamChunk(delta=result.text[len(last_dom_text):])
+                                last_dom_text = result.text
+                            break
+                        if result.status == "non_text":
+                            # P2.5 RCA fix: non_text is NOT terminal here. The backend
+                            # propagates intermediary nodes (reasoning_recap, thoughts,
+                            # model_editable_context) BEFORE the final text node.
+                            # Treating non_text as terminal caused an intermittent
+                            # race: the reconciliation saw the intermediaries,
+                            # concluded "non-text", and yielded the placeholder even
+                            # though the text node would appear within seconds.
+                            # Now: keep polling (like not_ready) — the text node may
+                            # still be propagating. Only after the loop exhausts do we
+                            # yield the placeholder.
+                            pass
+                        if result.status in ("ambiguous", "degraded_not_fresh", "fetch_failed"):
+                            # Keep polling — these may resolve as the backend settles.
+                            pass
+                        # not_ready → keep polling.
+                        await asyncio.sleep(0.5)
+                    else:
+                        # Loop exhausted without a text match.
+                        # If the last status was non_text (genuinely non-text
+                        # response after full polling), fall through to the
+                        # placeholder below. Otherwise raise a typed error.
+                        if last_status != "non_text":
+                            raise TurnReconciliationError(
+                                conversation_id=conv_id,
+                                anchor_mode=turn_anchor.mode,
+                                last_status=last_status,
+                                diagnostic={
+                                    "captured_id": turn_anchor.captured_user_message_id,
+                                    "had_non_text_content": had_non_text_content,
+                                    "last_fetch_diagnostic": last_diagnostic,
+                                },
+                            )
+                    # Non-text placeholder (unchanged from pre-A2).
+                    if not last_dom_text and had_non_text_content:
+                        placeholder = (
+                            "[Non-text response generated (image/tool-use/etc.) — "
+                            "use get_conversation to retrieve full content.]"
                         )
-                # Non-text placeholder (unchanged from pre-A2).
-                if not last_dom_text and had_non_text_content:
-                    placeholder = (
-                        "[Non-text response generated (image/tool-use/etc.) — "
-                        "use get_conversation to retrieve full content.]"
-                    )
-                    yield StreamChunk(delta=placeholder)
+                        yield StreamChunk(delta=placeholder)
         finally:
             # A2 Step 9: ALWAYS clear the capture scope (failure-mode E).
             if capture_scope is not None:

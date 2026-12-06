@@ -130,6 +130,9 @@ class UI:
         # change before deciding whether a second Escape is needed.
         await self.key("Escape",27)
         await self.wait("!("+read+").open"+("||!("+read+").slider" if state.get("slider") else ""))
+        if not state.get("slider"):
+            # The observer just confirmed full closure, with no nested menu.
+            return
         state=await self.js(read)
         if not isinstance(state,dict) or type(state.get("open")) is not bool:
             raise ModeUnavailable("Menu closure could not be verified")
@@ -137,21 +140,35 @@ class UI:
             await self.key("Escape",27)
             await self.wait("!("+read+").open")
 
+    async def action_state(self, expr, satisfied):
+        """One fresh DOM snapshot for desired state and hit-tested control."""
+        control=self.control_probe(expr)
+        read=("(()=>{const done=Boolean("+satisfied+");"
+              "return {done,control:done?null:("+control+")};})()")
+        state=await self.js(read)
+        if isinstance(state,dict) and state.get("done") is True:
+            return state
+        if not isinstance(state,dict) or not isinstance(state.get("control"),dict) or not state["control"].get("position"):
+            await self.wait("(()=>{const s="+read+";return s.done||s.control?.position;})()")
+            state=await self.js(read)
+        if not isinstance(state,dict) or (state.get("done") is not True and
+                (not isinstance(state.get("control"),dict) or not state["control"].get("position"))):
+            raise ModeUnavailable("Requested UI control unavailable or covered")
+        return state
+
     async def open_menu(self,expr,target):
-        # If the expected menu content already exists, do not toggle it.
-        if await self.js("Boolean("+target+")") is True:
-            return
-        info=await self.inspect_control(expr)
+        state=await self.action_state(expr,target)
+        if state.get("done") is True:
+            return True
+        info=state["control"]
         if info.get("expanded")!="true":
-            # Recheck the target after a readiness wait; hydration can open
-            # the menu between the first observation and the hit-test.
-            if await self.js("Boolean("+target+")") is True:
-                return
             await self.dispatch_control(info)
+        return False
 
     @timed_phase("model_family_menu_ms")
     async def open_family_menu(self,family):
-        await self.open_menu(self.PICKER,family)
+        if await self.open_menu(self.PICKER,family) is True:
+            return
         try:
             await self.wait(family,timeout=.6)
             return
@@ -165,7 +182,8 @@ class UI:
                 except ModeUnavailable as exc:
                     raise ModelPickerUnavailable("GPT-6.2 model menu unavailable") from exc
         logger.info("Model picker verified closed; reopening once before send")
-        await self.open_menu(self.PICKER,family)
+        if await self.open_menu(self.PICKER,family) is True:
+            return
         try:
             await self.wait(family)
         except ModeUnavailable as exc:
@@ -173,12 +191,10 @@ class UI:
 
     async def select_radio(self,control,target):
         checked=self.checked(target)
-        if await self.js(checked) is True:
+        state=await self.action_state(target,checked)
+        if state.get("done") is True:
             return
-        info=await self.inspect_control(target)
-        if await self.js(checked) is True:
-            return
-        await self.dispatch_control(info)
+        await self.dispatch_control(state["control"])
         # Some menus close on selection, others stay open. Only a verified
         # closed menu is reopened, and a radio is never clicked twice.
         await self.wait(checked+"||("+self.closed(control)+"&&!Boolean("+target+"))")
@@ -198,8 +214,12 @@ class UI:
         try:
             await self.open_family_menu(family)
             with measure_phase("model_selection_read_ms"):
-                await self.select_radio(self.PICKER,family)
                 correct=self.checked(family)+"&&("+self.LABEL+")?.innerText.trim().toLowerCase()==="+json.dumps(effort)
+                # The common case verifies both the selected family and the
+                # requested effort in one live read, not a cached preference.
+                if await self.js(correct) is True:
+                    return
+                await self.select_radio(self.PICKER,family)
                 if await self.js(correct) is True:
                     return
             await self.open_power()

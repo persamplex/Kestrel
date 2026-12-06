@@ -3,10 +3,10 @@ import asyncio
 import time
 
 
-def observer_expression(predicate, timeout_ms):
+def observer_expression(predicate, timeout_ms, *, coalesce=False):
     # MutationObserver handles hydration; resize/load and a low-frequency
     # fallback cover layout-only changes. All listeners are removed on exit.
-    return """(() => new Promise(resolve => {
+    expression = """(() => new Promise(resolve => {
       let observer, deadline, fallback, finished = false;
       const finish = value => {
         if (finished) return;
@@ -40,9 +40,18 @@ def observer_expression(predicate, timeout_ms):
       deadline = setTimeout(()=>finish(false),""" + str(int(timeout_ms)) + """);
       check();
     }))()"""
+    if coalesce:
+        # Only the read-only MutationObserver is batched. The initial check,
+        # timer, focus, load and resize checks and exact predicate are unchanged.
+        expression=expression.replace("let observer, deadline, fallback, finished = false;",
+            "let observer, deadline, fallback, scheduled, finished = false;")
+        expression=expression.replace("clearTimeout(deadline);","clearTimeout(deadline); clearTimeout(scheduled);")
+        expression=expression.replace("observer = new MutationObserver(check);",
+            "observer = new MutationObserver(()=>{if(finished||scheduled)return; scheduled=setTimeout(()=>{scheduled=null;check();},100);});")
+    return expression
 
 
-async def wait_dom(driver, predicate, timeout=15):
+async def wait_dom(driver, predicate, timeout=15, *, coalesce=False):
     """Read-only wait, tolerant of transient execution-context replacement."""
     from .cdp_driver import CDPJSError
     end = time.monotonic() + timeout
@@ -51,7 +60,7 @@ async def wait_dom(driver, predicate, timeout=15):
         try:
             async with asyncio.timeout(remaining):
                 if await driver._js_strict(
-                    observer_expression(predicate, max(1, int(window * 1000))),
+                    observer_expression(predicate, max(1, int(window * 1000)), coalesce=coalesce),
                     timeout=min(remaining, window + .75)
                 ) is True:
                     return True

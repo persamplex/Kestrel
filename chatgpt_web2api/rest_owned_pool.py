@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import time
+import weakref
 from contextlib import asynccontextmanager
 
 from aiohttp import web
@@ -16,7 +17,7 @@ from aiohttp import web
 from .async_dispatch import Busy, Dispatcher, QueueTimeout, resources
 from .breakers import BreakerKind
 from .cdp_driver import AuthExpiredError, CDPDriver, CDPJSError, RateLimitError, is_rate_limited_text
-from .dynamic_pool import DynamicPool
+from .dynamic_pool import DynamicPool, CleanCreateFailure, TransientPrepareFailure, RecycleDeferred, RecycleQuarantined
 from .kestrel import active_trace, mark
 from .model_modes import ID_RE, ModeUnavailable, ForegroundUnavailable
 from .selectors import selectors, visible_editor
@@ -245,9 +246,17 @@ class BackgroundGate:
         self.failures = 0
         self.background_activations = 0
         self.peak_background_leases = 0
+        self.background_focus_reuses = 0
+        self.background_focus_setups = 0
+        self.warm_focus_preparations = 0
+        self._focus_sessions = weakref.WeakKeyDictionary()
+
+    @property
+    def request_leases(self):
+        return sum(not lease.preparation for lease in self.active.values())
 
     @asynccontextmanager
-    async def scope(self, driver):
+    async def scope(self, driver, *, preparation=False):
         from .dom_wait import wait_dom
         mark("foreground_wait_start")
         self.guard.check()
@@ -259,8 +268,9 @@ class BackgroundGate:
             self.failures += 1
             raise ForegroundUnavailable("Background target already leased")
         lease = BackgroundLease(self, driver)
+        lease.preparation = preparation
         self.active[target] = lease
-        self.peak_background_leases = max(self.peak_background_leases, len(self.active))
+        self.peak_background_leases = max(self.peak_background_leases, self.request_leases)
         mark("foreground_wait_end")
         try:
             try:
@@ -274,21 +284,47 @@ class BackgroundGate:
                 lease.assert_identity()
                 mark("foreground_probe_end")
                 mark("foreground_focus_start")
-                reply = await driver._cdp("Emulation.setFocusEmulationEnabled",
-                                          {"enabled": True}, timeout=3, _retry=False)
-                if "error" in reply or "result" not in reply:
-                    raise ForegroundUnavailable("Browser rejected target focus emulation")
-                lease.assert_identity()
-                if not await wait_dom(driver, "()=>"+ForegroundGate.FOCUSED, timeout=3):
-                    raise ForegroundUnavailable("Emulated page focus did not verify")
-                mark("foreground_focus_end")
-                mark("foreground_verify_start")
-                await lease.verify()
-                mark("foreground_verify_end")
-                self.background_activations += 1
+                cached = self._focus_sessions.get(driver)
+                reused = False
+                # A session-local hint is never proof of focus or authorization.
+                # Every lease still checks real target identity and live guard.
+                if cached is not None and cached[0] == target and cached[1] is lease.socket:
+                    try:
+                        mark("foreground_verify_start")
+                        await lease.verify()
+                        mark("foreground_verify_end")
+                        reused = True
+                    except ForegroundUnavailable:
+                        # Re-establish focus only before a send and only while
+                        # the original owned socket is still confirmed.
+                        lease.assert_identity()
+                if not reused:
+                    self._focus_sessions.pop(driver, None)
+                    reply = await driver._cdp("Emulation.setFocusEmulationEnabled",
+                                              {"enabled": True}, timeout=3, _retry=False)
+                    if "error" in reply or "result" not in reply:
+                        raise ForegroundUnavailable("Browser rejected target focus emulation")
+                    lease.assert_identity()
+                    if not await wait_dom(driver, "()=>"+ForegroundGate.FOCUSED, timeout=3):
+                        raise ForegroundUnavailable("Emulated page focus did not verify")
+                    mark("foreground_focus_end")
+                    mark("foreground_verify_start")
+                    await lease.verify()
+                    mark("foreground_verify_end")
+                    self._focus_sessions[driver] = (target, lease.socket)
+                    self.background_focus_setups += 1
+                else:
+                    mark("foreground_focus_end")
+                if preparation:
+                    self.warm_focus_preparations += 1
+                else:
+                    self.background_activations += 1
+                    if reused:
+                        self.background_focus_reuses += 1
                 driver._foreground_lease = lease
                 mark("foreground_ready")
             except Exception:
+                self._focus_sessions.pop(driver, None)
                 self.failures += 1
                 raise
             yield lease
@@ -309,6 +345,12 @@ class OwnedDriverBrowser:
         self.outer = outer
         self.guard = guard
         self.tabs = {}
+        self.warm_draft_recoveries = 0
+        self.warm_blank_verified = 0
+        self.warm_recycled = 0
+        self.recycle_full_navigation = 0
+        self.recycle_recovered = 0
+        self.last_recycle_probe = None
         mode = os.getenv("KESTREL_UI_EXECUTION_MODE", "foreground")
         if mode not in {"foreground", "background"}:
             raise ValueError("Invalid KESTREL_UI_EXECUTION_MODE")
@@ -350,16 +392,196 @@ class OwnedDriverBrowser:
                 foreground_gate=self.foreground,
             )
             self.tabs[slot] = (driver, worker)
-        except BaseException:
+        except BaseException as exc:
+            known_owned = self.owns_worker_target(driver)
+            if driver.target_id and not known_owned:
+                # Do not close a target whose ownership is ambiguous.
+                raise
             try:
                 await self.drop(slot)
             except Exception:
                 logger.error("Owned driver creation cleanup could not be verified")
+                raise
+            if known_owned and isinstance(exc, (ModeUnavailable,AuthExpiredError,RateLimitError)):
+                if isinstance(exc,AuthExpiredError):
+                    self.guard.block_auth()
+                if isinstance(exc,RateLimitError) and not getattr(exc,"local_cooldown",False):
+                    self.guard.note_rate_limit(exc.retry_after)
+                raise CleanCreateFailure("Owned readiness failed; target removal verified") from exc
             raise
 
     async def prepare(self, slot):
         driver, _ = self.tabs[slot]
+        # Warmup is read-only except for target-scoped focus setup. Draft
+        # archiving belongs to the request path, not background preparation.
+        try:
+            await self.guard.verify_browser(driver)
+            if isinstance(self.foreground, BackgroundGate):
+                from .lock_resolver import MutationLock,resolve_mutation_lock
+                key=resolve_mutation_lock(driver,True)
+                async with MutationLock(*key):
+                    if resolve_mutation_lock(driver,True)!=key:
+                        raise ForegroundUnavailable("Warm target changed")
+                    async with self.foreground.scope(driver, preparation=True) as lease:
+                        await self._warm_blank(driver,lease,allow_navigation=False)
+        except (ModeUnavailable,AuthExpiredError,RateLimitError) as exc:
+            if not self.owns_worker_target(driver):
+                raise
+            if isinstance(exc,AuthExpiredError):
+                self.guard.block_auth()
+            if isinstance(exc,RateLimitError) and not getattr(exc,"local_cooldown",False):
+                self.guard.note_rate_limit(exc.retry_after)
+            raise TransientPrepareFailure("Owned warm readiness not confirmed") from exc
+
+    @staticmethod
+    def recycle_safe_expression():
+        editor=visible_editor(json.dumps(selectors()["composer"]["editor"]+", "+selectors()["composer"]["fallback"]))
+        return ("(()=>{const e="+editor+";return ("+RestOwnedPool.safe_preload_expression()+")"
+                "&&!!e&&!e.closest('[inert]')&&!e.querySelector('img,video,a,button,[contenteditable=false]');})()")
+
+    async def _warm_blank(self,driver,lease,*,allow_navigation):
+        from .draft_recovery import inspect_fresh_or_draft,recover_plain_draft
+        lease.assert_identity()
+        state=await inspect_fresh_or_draft(driver,False)
+        lease.assert_identity()
+        if not (state and (state.get("blank") or state.get("draft"))):
+            if not allow_navigation:
+                raise ModeUnavailable("Warm composer is neither blank nor recoverable")
+            # New chat SPA leaves old turn nodes mounted on this UI build.
+            # Do not accept those nodes as a clean conversation or wait 11s
+            # before a reload. Start one known public navigation immediately.
+            if await driver._js_strict(self.recycle_safe_expression(),timeout=3) is not True:
+                raise RecycleQuarantined("Recycle navigation would discard unverified content")
+            lease.assert_identity()
+            self.recycle_full_navigation+=1
+            started=time.monotonic()
+            try:
+                async with asyncio.timeout(30):
+                    await driver.navigate_new_chat(force_full=True,maintenance=True)
+            finally:
+                logger.info("Recycle full navigation elapsed %.3fs",time.monotonic()-started)
+            lease.assert_identity()
+            state=await inspect_fresh_or_draft(driver,False)
+        if state and state.get("draft"):
+            if not await recover_plain_draft(driver,False,snapshot=state["draft"],identity_check=lease.assert_identity):
+                raise ModeUnavailable("Warm draft cannot be safely recovered")
+            self.warm_draft_recoveries+=1
+            await self.guard.prepare_browser(driver,timeout=8,poll=.2)
+        await lease.verify()
+        state=await inspect_fresh_or_draft(driver,False)
+        lease.assert_identity()
+        if not state or state.get("blank") is not True:
+            raise ModeUnavailable("Warm blank state not verified")
+        driver._current_conv_id=None
+        self.warm_blank_verified+=1
+
+    async def recycle(self,slot,session):
+        from .lock_resolver import MutationLock,resolve_mutation_lock
+        driver,worker=self.tabs[slot]
+        if not self.owns_worker_target(driver) or not driver.is_connected or worker._recovery.dirty:
+            raise RuntimeError("Cannot recycle unverified worker")
+        try:
+            self.guard.check()
+        except (AuthExpiredError,RateLimitError):
+            raise RecycleDeferred("Account not available")
+        key=resolve_mutation_lock(driver,True)
+        async with MutationLock(*key):
+            if resolve_mutation_lock(driver,True)!=key:
+                raise ForegroundUnavailable("Recycle target changed")
+            async with self.foreground.scope(driver,preparation=True) as lease:
+                lease.assert_identity()
+                if session.startswith("conversation:"):
+                    cid=session.split(":",1)[1]
+                    if not driver._is_url_at_conversation(await driver._js_strict("location.href",timeout=3),cid):
+                        raise RecycleDeferred("Idle conversation route changed")
+                if await driver._js_strict(self.recycle_safe_expression(),timeout=3) is not True:
+                    raise RecycleDeferred("Idle tab has unsent content or active generation")
+                lease.assert_identity()
+                try:
+                    await self._warm_blank(driver,lease,allow_navigation=True)
+                except (AuthExpiredError,RateLimitError):
+                    raise RecycleQuarantined("Account changed during reset")
+                except Exception as exc:
+                    # Navigation may have succeeded but hydration/verification
+                    # has not. Keep the target reserved; never delete a live
+                    # tab merely for a readiness failure.
+                    if not self.owns_worker_target(driver) or not driver.is_connected:
+                        raise
+                    lease.assert_identity()
+                    await self._record_recycle_probe(driver)
+                    try:
+                        async with asyncio.timeout(5):
+                            await self._finish_recovery(driver,lease)
+                    except Exception:
+                        raise RecycleQuarantined("Same-target readiness not confirmed") from exc
+                self._reset_worker_state(worker)
+                self.warm_recycled+=1
+
+    @staticmethod
+    def _reset_worker_state(worker):
+        worker._warm_state.invalidate()
+        worker._last_conv_id=None
+        worker._last_project_id=None
+
+    async def _record_recycle_probe(self,driver):
+        from .draft_recovery import readiness_flags_expression
+        try:
+            flags=await driver._js_strict(readiness_flags_expression(),timeout=2)
+            if isinstance(flags,dict):
+                # Allowlisted booleans only, never editor text or conversation IDs.
+                self.last_recycle_probe={k:v for k,v in flags.items() if type(v) is bool}
+                logger.info("Recycle readiness flags: %s",json.dumps(self.last_recycle_probe,sort_keys=True))
+        except Exception:
+            pass
+
+    async def _finish_recovery(self,driver,lease):
+        from .draft_recovery import inspect_fresh_or_draft
+        from .dom_wait import wait_dom
+        from .spa_navigation import blank_predicate
+        from .draft_recovery import draft_probe
+        lease.assert_identity()
+        ready="()=>("+blank_predicate(False,None)+")()||!!("+draft_probe(False)+")()"
+        if not await wait_dom(driver,ready,timeout=4):
+            raise ModeUnavailable("Fresh state still unavailable")
+        lease.assert_identity()
+        await self._warm_blank(driver,lease,allow_navigation=False)
+
+    async def recover_quarantined(self,slot):
+        from .lock_resolver import MutationLock,resolve_mutation_lock
+        driver,worker=self.tabs[slot]
+        if not self.owns_worker_target(driver) or not driver.is_connected:
+            raise RuntimeError("Quarantined target no longer connected or owned")
+        try:
+            self.guard.check()
+            key=resolve_mutation_lock(driver,True)
+            async with MutationLock(*key):
+                if resolve_mutation_lock(driver,True)!=key:
+                    raise ForegroundUnavailable("Quarantined target changed")
+                async with self.foreground.scope(driver,preparation=True) as lease:
+                    await self._finish_recovery(driver,lease)
+        except Exception as exc:
+            if not self.owns_worker_target(driver) or not driver.is_connected:
+                raise
+            await self._record_recycle_probe(driver)
+            raise RecycleQuarantined("Quarantined target still not ready") from exc
+        self._reset_worker_state(worker)
+        self.warm_recycled+=1
+        self.recycle_recovered+=1
+
+    async def check_spare(self, slot):
+        driver, _ = self.tabs[slot]
+        target=driver.target_id
+        if not self.owns_worker_target(driver) or not driver.is_connected:
+            raise RuntimeError("Idle target disconnected or identity changed")
         await self.guard.verify_browser(driver)
+        if isinstance(self.foreground,BackgroundGate):
+            from .draft_recovery import inspect_fresh_or_draft
+            state=await inspect_fresh_or_draft(driver,False)
+            if not state or state.get("blank") is not True:
+                # Restore a verified archived plain draft in the same owned tab.
+                await self.prepare(slot)
+        if not self.owns_worker_target(driver) or driver.target_id!=target:
+            raise RuntimeError("Idle target changed during readiness probe")
 
     async def drop(self, slot):
         item = self.tabs.get(slot)
@@ -367,8 +589,8 @@ class OwnedDriverBrowser:
             return
         driver, _ = item
         target_id = driver.target_id
-        if target_id and target_id == self.outer._driver.target_id:
-            raise RuntimeError("Refusing to close the sign-in target")
+        if target_id and not self.owns_worker_target(driver):
+            raise RuntimeError("Refusing to close a non-unique or unowned target")
         await driver.close()
         if target_id:
             deadline = time.monotonic() + 5
@@ -399,22 +621,32 @@ class RestOwnedPool:
         self.runtime = outer._kestrel
         self.guard = AccountGuard(outer._breakers)
         self.sizing = plan(
-            requested=2, max_workers=2, min_workers=1, max_tabs=2, warm=1,
+            requested=2, max_workers=2, min_workers=1, max_tabs=4, warm=2,
             memory_high=.8, reserve_mib=640, per_tab_mib=160, workers_per_cpu=2,
             cpu_limit=cpu_budget(), ram_limit=memory_budget(),
         )
         self.browser = OwnedDriverBrowser(outer, self.guard)
+        self._resource_sample=None
+        self._cpu_ratio=0.0
         self.pool = DynamicPool(
             self.browser, capacity=self.sizing["capacity"], idle_seconds=300,
-            memory_ratio=self.pressure_ratio, high=.8, low=.65,
-            warm_spares=self.sizing["capacity"], prepare_delay=1, evict_idle_on_demand=True,
+            memory_ratio=self.pressure_ratio, high=.8, low=.75,
+            warm_spares=self.sizing["workers"], prepare_delay=1, evict_idle_on_demand=True,
             create_timeout=70, drop_timeout=15, fail_on_prepare=True,
-            evict_idle_under_pressure=True,
+            evict_idle_under_pressure=True, replenish_idle=True, eager_replenish=True,
+            burst_reserve=self.sizing["workers"],
+            recycle_idle=isinstance(self.browser.foreground,BackgroundGate),recycle_parallel=2,
+            affinity_grace=1.0,recycle_timeout=45,critical=.90,
+            adaptive=True,cpu_ratio=self.cpu_ratio,profile_resources=resources,
+            submission_busy=lambda: bool(getattr(self.browser.foreground,"request_leases",0)),
+            maintenance_allowed=lambda: not self.guard.auth_blocked and not self.guard.remaining() and self.outer._breakers.first_open() is None,
+            protected_sessions=lambda: set(self.engine.active)|{job.session for job in self.engine.pending},
         )
+        self.pool_acquire_seconds = 20
         self.engine = Dispatcher(
             workers=self.sizing["workers"], min_workers=1,
             queue_limit=self.runtime.limit, queue_timeout=self.runtime.queue_seconds,
-            pressure=self.pressure_ratio, high=.8, low=.65,
+            pressure=self.pressure_ratio, high=.90, low=.80,
         )
         self.runtime.dispatcher_status = self.status
         self.runtime.execution_mode = "async-owned-tab-pool"
@@ -425,6 +657,23 @@ class RestOwnedPool:
         self.prepared_conversations = 0
         self.prepare_reuses = 0
         self.prepare_errors = 0
+        self.anchor_ready = False
+        self.auth_recoveries = 0
+        self.anchor_recovery_attempts = 0
+        self.supervisor_restart_state = "idle"
+
+    def cpu_ratio(self):
+        now=time.monotonic()
+        old=self._resource_sample
+        if old is not None and now-old[0]<.5:
+            return self._cpu_ratio
+        v=resources()
+        usage=v.get("cpu_usage_usec")
+        if isinstance(usage,int):
+            if old is not None and usage>=old[1]:
+                self._cpu_ratio=max(0,(usage-old[1])/((now-old[0])*1e6*max(.1,cpu_budget())))
+            self._resource_sample=(now,usage)
+        return self._cpu_ratio
 
     def pressure_ratio(self):
         if self.guard.remaining() or self.guard.auth_blocked or self.outer._breakers.first_open() is not None:
@@ -433,34 +682,111 @@ class RestOwnedPool:
         current, limit = values["ram_bytes"], values["ram_limit_bytes"]
         return current / limit if current is not None and limit else 1.0
 
+    async def _recover_anchor(self):
+        driver=self.outer._driver
+        if not driver.is_connected or self.guard.remaining():
+            return False
+        if self.guard.auth_blocked or self.outer._breakers.is_open(BreakerKind.AUTH_EXPIRED):
+            # Recovery only after the actual sign-in tab is manually ready.
+            # Do not navigate, solve verification or clear an unverified breaker.
+            flags=await driver._js_strict(self.guard.readiness_expression(),timeout=4)
+            if not isinstance(flags,dict) or not all(flags.get(k) is True for k in ("origin","signed_in","composer")) or flags.get("challenge") is not False or flags.get("login") is not False:
+                return False
+            if not await driver.recover_auth():
+                return False
+            self.guard.auth_blocked=False
+            self.auth_recoveries+=1
+        await self.guard.prepare_browser(driver,timeout=10)
+        self.anchor_ready=True
+        if not self.pool.closed:
+            await self.pool.start()
+        return True
+
+    async def _supervise(self):
+        while True:
+            await asyncio.sleep(15)
+            if self.pool.closed:
+                # Unknown browser state cannot be recovered in-place.
+                return
+            if self.pool.worker is not None and self.pool.worker.done():
+                async with self.pool.cv:
+                    self.pool.closed=True
+                    self.pool.cv.notify_all()
+                logger.error("Pool maintainer stopped; admission closed")
+                return
+            if not self.anchor_ready or self.guard.auth_blocked or self.outer._breakers.is_open(BreakerKind.AUTH_EXPIRED):
+                if self.pool.leased or self.pool.creating or self.pool.recycling:
+                    continue
+                self.anchor_recovery_attempts+=1
+                try:
+                    async with asyncio.timeout(20):
+                        await self._recover_anchor()
+                except Exception as exc:
+                    logger.info("Sign-in readiness recovery deferred: %s",type(exc).__name__)
+
     async def lifecycle(self, app):
         try:
             await self.guard.prepare_browser(self.outer._driver)
+            self.anchor_ready=True
         except (AuthExpiredError, RateLimitError):
             logger.warning("Account guard blocked pool preparation")
         except Exception:
-            logger.warning("Existing sign-in target UI could not be verified; pool admission stopped")
-            self.pool.closed = True
-
-        if not self.pool.closed:
+            logger.warning("Existing sign-in target UI not ready; background supervisor will recheck")
+        if self.anchor_ready:
             await self.pool.start()
+        supervisor=asyncio.create_task(self._supervise())
         try:
             async with self.engine:
                 yield
         finally:
+            supervisor.cancel()
+            await asyncio.gather(supervisor,return_exceptions=True)
             await self.pool.close()
 
     def status(self):
         return {
             **self.engine.status(),
             "max_tabs": self.pool.capacity,
+            "anchor_ready": self.anchor_ready,
+            "auth_recoveries": self.auth_recoveries,
+            "anchor_recovery_attempts": self.anchor_recovery_attempts,
+            "pool_worker_alive": self.pool.worker is not None and not self.pool.worker.done(),
+            "supervisor_restart_state": self.supervisor_restart_state,
+            "accepting_requests": self.can_accept() and self.runtime.inflight<self.runtime.limit,
+            "operational_state": ("auth_required" if self.guard.auth_blocked else
+                "cooldown" if self.guard.remaining() else "degraded" if self.pool.closed or self.pool.capacity_degraded() else
+                "warming" if not self.is_ready() else "starved" if not self.pool.spares and not self.pool.leased else
+                "busy" if self.pool.leased else "recovering" if self.pool.quarantined else "ready"),
             "owned_tabs": len(self.browser.tabs),
             "leased_tabs": len(self.pool.leased),
             "peak_leased_tabs": self.pool.peak_leased,
             "warm_spares": len(self.pool.spares),
-            "idle_owned_tabs": len(set(self.pool.owners) - self.pool.leased - self.pool.retiring),
+            "warm_deficit": max(0,self.pool.warm_spares-len(self.pool.spares)),
+            "recycling_tabs":len(self.pool.recycling),
+            "warm_recycled":self.browser.warm_recycled,
+            "recycle_full_navigation":self.browser.recycle_full_navigation,
+            "recycle_recovered":self.browser.recycle_recovered,
+            "last_recycle_probe":self.browser.last_recycle_probe,
+            "quarantined_tabs":len(self.pool.quarantined),
+            "quarantine_exhausted":sum(n>=4 for n in self.pool.quarantine_attempts.values()),
+            "ready_for_new_chat":bool(self.pool.spares and self.pressure_ratio()<self.pool.critical and self.is_ready()),
+            "pool_acquire_timeouts":self.pool.lifecycle_counts["acquire_timeout"],
+            "warm_spares_desired": self.pool.desired_spares(),
+            "warm_checking": self.pool.checking is not None,
+            "browser_resources": resources(),
+            "cpu_utilization_ratio":round(self.cpu_ratio(),3),
+            "maintenance_parallel_limit":self.pool.maintenance_limit,
+            "capacity_degraded":self.pool.capacity_degraded(),
+            "warm_starvation_seconds":round(max(0,time.monotonic()-self.pool.deficit_since),3) if self.pool.deficit_since is not None else 0,
+            "recent_pool_timeout":self.pool.last_acquire_timeout is not None and time.monotonic()-self.pool.last_acquire_timeout<60,
+            "operation_resource_profiles":self.pool.phase_profiles,
+            "slot_resource_profiles":self.pool.slot_profiles,
+            "renderer_heap_estimates":{s:getattr(d,"_renderer_heap_estimate",None) for s,(d,_) in self.browser.tabs.items()},
+            "profile_scope":"container deltas during slot operation; renderer JS heap is an estimate, not per-tab RSS or CPU attribution",
+            "idle_owned_tabs": len(set(self.pool.owners) - self.pool.leased - self.pool.retiring - set(self.pool.quarantined)),
             "pool_waiting_requests": sum(self.pool.waiters.values()),
-            "pool_preparing": self.pool.creating,
+            "pool_acquire_timeout_seconds": self.pool_acquire_seconds,
+            "pool_preparing": self.pool.creating or bool(self.pool.recycling),
             "pool_retiring_tabs": len(self.pool.retiring),
             "idle_ttl_seconds": self.pool.idle_seconds,
             "prepared_conversations": self.prepared_conversations,
@@ -469,7 +795,12 @@ class RestOwnedPool:
             "ui_execution_mode": self.browser.foreground.mode,
             "background_activations": getattr(self.browser.foreground, "background_activations", 0),
             "peak_background_leases": getattr(self.browser.foreground, "peak_background_leases", 0),
-            "active_background_leases": len(getattr(self.browser.foreground, "active", {})),
+            "active_background_leases": getattr(self.browser.foreground, "request_leases", 0),
+            "background_focus_reuses": getattr(self.browser.foreground, "background_focus_reuses", 0),
+            "background_focus_setups": getattr(self.browser.foreground, "background_focus_setups", 0),
+            "warm_focus_preparations": getattr(self.browser.foreground, "warm_focus_preparations", 0),
+            "warm_draft_recoveries": self.browser.warm_draft_recoveries,
+            "warm_blank_verified": self.browser.warm_blank_verified,
             "foreground_activations": self.browser.foreground.activations,
             "foreground_focus_reuses": self.browser.foreground.focus_reuses,
             "foreground_failures": self.browser.foreground.failures,
@@ -491,18 +822,28 @@ class RestOwnedPool:
             "sizing": self.sizing,
         }
 
-    def is_ready(self):
+    def can_accept(self):
         return (
-            not self.pool.closed and not self.engine.closed and not self.guard.auth_blocked
+            self.anchor_ready and self.pool.worker is not None and not self.pool.worker.done()
+            and not self.pool.closed and not self.engine.closed and not self.guard.auth_blocked
             and not self.guard.remaining() and self.outer._breakers.first_open() is None
-            and any(
+            and (self.pool.creating or bool(self.pool.recycling) or any(
                 self.browser.tabs[s][0].is_connected
                 for s in set(self.pool.spares) | set(self.pool.owners)
-                if s in self.browser.tabs and s not in self.pool.retiring
-            )
+                if s in self.browser.tabs and s not in self.pool.retiring and s not in self.pool.quarantined
+            ))
         )
+    def is_ready(self):
+        return self.can_accept() and any(
+            self.browser.tabs[s][0].is_connected
+            for s in set(self.pool.spares)|set(self.pool.owners)
+            if s in self.browser.tabs and s not in self.pool.retiring and s not in self.pool.quarantined
+        )
+
     def health(self):
-        return {"ready": self.is_ready(), **self.status()}
+        state=self.status()
+        return {"ready":self.is_ready(),**state,
+                "capacity_degraded":bool(state["capacity_degraded"] or state["quarantine_exhausted"])}
 
     @staticmethod
     def session_key(body):
@@ -550,6 +891,25 @@ class RestOwnedPool:
             "![...document.querySelectorAll('input[type=file]')].some(x=>x.files?.length);})()"
         )
 
+    async def _wait_preload_pressure(self,deadline):
+        # Preload is heavier than ordinary chat. Keep its existing 80%
+        # threshold but allow transient pressure to subside within the
+        # shared acquisition budget; never extend that deadline.
+        waited=False
+        while True:
+            if (error:=self.guard_response()) is not None:
+                return error
+            remaining=deadline-time.monotonic()
+            if remaining<=0:
+                self.pool.lifecycle_counts["preload_pressure_timeout"]+=1
+                return self.error(503,"resource_pressure","Preload resource deadline exceeded; message not submitted")
+            if self.pressure_ratio()<.8:
+                return None
+            if not waited:
+                self.pool.lifecycle_counts["preload_pressure_waited"]+=1
+                waited=True
+            await asyncio.sleep(min(.15,remaining))
+
     async def prepare_conversation(self, request):
         """Explicit authenticated preload of one known conversation, without sending."""
         if (error := self.outer._check_auth(request)) is not None:
@@ -567,7 +927,7 @@ class RestOwnedPool:
             key = self.session_key({"conversation_id": cid})
         except (ValueError, TypeError):
             return self.error(400, "invalid_request", "Expected a conversation UUID only")
-        if not self.is_ready():
+        if not self.can_accept():
             return self.error(503, "pool_not_ready", "Browser pool not ready; no message submitted")
         started = time.monotonic()
 
@@ -578,10 +938,11 @@ class RestOwnedPool:
             remaining = self.runtime.queue_seconds - (time.monotonic() - job.created)
             if remaining <= 0:
                 return self.error(503, "queue_timeout", "Preload queue deadline exceeded")
-            if self.pressure_ratio() >= .8:
-                return self.error(503, "resource_pressure", "Preload deferred due to resource pressure")
+            acquisition_deadline=time.monotonic()+min(remaining,self.pool_acquire_seconds)
+            if (error:=await self._wait_preload_pressure(acquisition_deadline)) is not None:
+                return error
             try:
-                async with self.pool.lease(session=key, timeout=remaining) as (slot, worker):
+                async with self.pool.lease(session=key, timeout=max(.001,acquisition_deadline-time.monotonic())) as (slot, worker):
                     if (error := self.guard_response()) is not None:
                         return error
                     driver = self.browser.tabs[slot][0]
@@ -593,8 +954,8 @@ class RestOwnedPool:
                             raise RuntimeError("Owned target changed")
                         if (error := self.guard_response()) is not None:
                             return error
-                        if self.pressure_ratio() >= .8:
-                            return self.error(503, "resource_pressure", "Preload deferred due to resource pressure")
+                        if (error:=await self._wait_preload_pressure(acquisition_deadline)) is not None:
+                            return error
                         await self.guard.verify_browser(driver)
                         previous = await driver._js_strict("location.href", timeout=3)
                         reused = driver._is_url_at_conversation(previous, cid)
@@ -635,10 +996,13 @@ class RestOwnedPool:
             return error
         try:
             body = await request.json()
+            from .api_contract import validate_chat
+            if (error := validate_chat(body)) is not None:
+                return error
             key = self.session_key(body)
         except (ValueError, TypeError):
             return self.error(400, "invalid_request", "Invalid request JSON or conversation identifier")
-        if not self.is_ready():
+        if not self.can_accept():
             return self.error(503, "pool_not_ready", "Browser pool not ready; message not submitted")
         self.outer._request_count += 1
         mark("queue_enter")
@@ -654,7 +1018,7 @@ class RestOwnedPool:
             try:
                 had_owner = key in self.pool.owners.values()
                 mark("pool_acquire_start")
-                async with self.pool.lease(session=key, timeout=remaining) as (slot, worker):
+                async with self.pool.lease(session=key, timeout=self.pool_acquire_seconds) as (slot, worker):
                     mark("pool_acquire_end")
                     if (error := self.guard_response()) is not None:
                         return error
@@ -695,6 +1059,10 @@ class RestOwnedPool:
             except RetireResponse as exc:
                 return exc.response
             except TimeoutError:
+                self.pool.lifecycle_counts["acquire_timeout"]+=1
+                self.pool.last_acquire_timeout=time.monotonic()
+                from .kestrel import mark_label
+                mark_label("timeout_stage","pool_acquire")
                 mark("queue_expired")
                 return self.error(503, "pool_timeout", "Browser pool deadline exceeded; no automatic retry")
             except Exception as exc:

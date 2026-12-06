@@ -1,0 +1,81 @@
+{
+  "date": "2026-12-06",
+  "package_version": "0.4.25",
+  "runtime_revision": "15.1",
+  "source": "operator-reported live Chat Completions benchmark; one run per revision; no raw requests or session identifiers retained",
+  "observations": [
+    {
+      "revision": "13",
+      "successes": 7,
+      "wall_seconds": 100.071,
+      "pool_timeouts": 3,
+      "memory_limit_gib": 2.5
+    },
+    {
+      "revision": "14",
+      "successes": 7,
+      "wall_seconds": 102.149,
+      "pool_timeouts": 3,
+      "memory_limit_gib": 3.0
+    },
+    {
+      "revision": "15",
+      "successes": 9,
+      "wall_seconds": 105.403,
+      "pool_timeouts": 1,
+      "memory_limit_gib": 3.5
+    },
+    {
+      "revision": "15.1",
+      "successes": 10,
+      "correct_answers": 10,
+      "wall_seconds": 117.578,
+      "pool_timeouts": 0,
+      "memory_limit_gib": 3.5
+    }
+  ],
+  "revision_15_1": {
+    "round_wall_seconds": [
+      14.93,
+      17.598,
+      26.058,
+      38.638,
+      19.714
+    ],
+    "round_end_warm_spares": [
+      2,
+      0,
+      0,
+      1,
+      0
+    ],
+    "navigation_p50_ms": 11.801,
+    "navigation_p95_ms": 487.428,
+    "pool_acquire_p50_ms": 5.45,
+    "pool_acquire_p95_ms": 19951.22,
+    "response_p50_ms": 16447.707,
+    "response_p95_ms": 38499.364,
+    "recycle_completed_during_load": 6,
+    "recycle_mean_during_load_ms": 22242.6895,
+    "evictions_during_load": 2,
+    "created_during_load": 0,
+    "cdp_errors": 0,
+    "warm_spares_after_recovery": 4,
+    "recycle_completed_after_recovery": 8
+  },
+  "limitations": [
+    "Small non-identical workloads across revisions; observed results, not statistically established speedup.",
+    "Percentiles use the runtime's implementation and a ten-request window.",
+    "Source publication includes a legacy TTL fix not applied to the live benchmarked container."
+  ],
+  "revision_15_1_conditions": {
+    "requests": 10,
+    "rounds": 5,
+    "parallel_requests": 2,
+    "stream": false,
+    "max_owned_tabs": 4,
+    "cpu_limit_cores": 4,
+    "memory_limit_gib": 3.5,
+    "pool_acquire_deadline_seconds": 20
+  }
+}

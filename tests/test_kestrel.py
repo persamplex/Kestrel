@@ -47,6 +47,13 @@ class TestKestrel(unittest.IsolatedAsyncioTestCase):
             self.assertIn("send_to_first_content_ms",m["success_latency"])
             self.assertGreaterEqual(m["success_latency"]["request_to_send_ms"]["p50"],0)
             self.assertEqual(m["statuses"],{"200":1,"queue_full":1})
+            self.assertEqual(m["runtime_update"],15)
+            self.assertEqual(len(m["recent_requests"]),1)
+            row=m["recent_requests"][0]
+            self.assertEqual(row["request_id"],r.headers["X-Request-ID"])
+            self.assertIn("request_to_send_ms",row)
+            self.assertNotIn("prompt",row)
+            self.assertNotIn("cdp_timings",row)
 
     async def test_queue_timeout_no_leaked_lock(self):
         lock = asyncio.Lock()

@@ -47,6 +47,17 @@ def record_cdp_timing(method, stats, outcome):
     total = max(0, end - start) / 1e6
     row["attempts"] += 1
     row["ok" if outcome == "ok" else "errors"] += 1
+    if outcome != "ok":
+        trace["cdp_error_count"] = trace.get("cdp_error_count",0)+1
+        errors = trace.setdefault("cdp_errors",[])
+        # Fixed, non-content labels only; never CDP parameters or error text.
+        if len(errors)<8:
+            stages = ("received","recovery_start","navigation_start","validation_start",
+                      "send_start","guard_start","send_ready_start","send_dispatch_start",
+                      "submitted","acknowledged","observer_start","observer_end")
+            stamps = trace["marks"]
+            stage = max((x for x in stages if x in stamps),key=stamps.get,default="received")
+            errors.append({"method":method,"kind":outcome,"stage":stage,"ms":round(total,3)})
     row["total_ms"] += total
     row["max_total_ms"] = max(row["max_total_ms"], total)
     sent = stats.get("sent")
@@ -57,6 +68,24 @@ def record_cdp_timing(method, stats, outcome):
         row["response_count"] += 1
         row["response_wait_ms"] += max(0, resolved - sent) / 1e6
         row["caller_resume_ms"] += max(0, end - max(resolved, sent)) / 1e6
+
+
+def mark_label(name,value):
+    trace=active_trace.get()
+    allowed={"ack_source":{"identity","dom","anchored_turn"},
+             "fresh_view_path":{"verified_blank","draft_recovered"},
+             "timeout_stage":{"pool_acquire","recovery","navigation","validation","composer_input","send_dispatch","send_confirmation","finalization","stream_write"}}
+    if trace is not None and not trace.get("closed") and value in allowed.get(name,set()):
+        trace.setdefault("labels",{})[name]=value
+
+
+def record_numeric_phase(name,value):
+    trace=active_trace.get()
+    allowed={"send_dom_roundtrip_ms","send_dom_js_ms","send_dom_check_ms","send_dom_click_ms",
+             "send_dom_outside_js_ms","send_dom_before_js_ms","send_dom_after_js_ms"}
+    if (trace is not None and not trace.get("closed") and name in allowed
+            and type(value) in (int,float) and math.isfinite(value) and value>=0):
+        trace.setdefault("phase_ms",{})[name]=value
 
 
 @contextmanager
@@ -177,7 +206,10 @@ class Runtime:
             }
             sample = {k:round((stamps[b]-stamps[a])*1000,3) for k,(a,b) in pairs.items() if a in stamps and b in stamps}
             sample.update({name: round(ms, 3) for name, ms in trace.get("phase_ms", {}).items()})
-            sample.update(cdp_calls=trace["cdp_calls"], status=status, cdp_methods=dict(trace["methods"]))
+            sample.update(trace.get("labels",{}))
+            sample.update(request_id=trace["id"], cdp_calls=trace["cdp_calls"], status=status,
+                          cdp_methods=dict(trace["methods"]),cdp_error_count=trace.get("cdp_error_count",0),
+                          cdp_errors=trace.get("cdp_errors",[]))
             sample["cdp_timings"] = {
                 method: {key: round(value, 3) if isinstance(value, float) else value
                          for key, value in row.items()}
@@ -202,14 +234,17 @@ class Runtime:
         for k in ("total_ms","queue_ms","dispatcher_wait_ms","post_pool_queue_ms","mutation_lock_ms","recovery_ms","navigation_ms","validation_ms","submit_ms","request_to_send_ms","pool_acquire_ms","foreground_wait_ms","foreground_activation_ms","foreground_probe_ms","foreground_switch_ms","foreground_focus_ms","foreground_verify_ms","send_ready_ms","send_dispatch_ms","baseline_ms","listener_check_ms","anchor_ms","composer_input_ms","guard_ms","send_click_ms","send_to_first_content_ms","ack_ms","ttft_ms","generation_observed_ms","completion_observed_ms","finalization_ms","observer_wait_ms","observer_total_ms","post_ack_ms","cdp_calls"):
             values = sorted(s[k] for s in successful if k in s)
             if values:
-                summary[k] = {"n":len(values),"p50":values[math.ceil(.5*len(values))-1],"p95":values[math.ceil(.95*len(values))-1]}
+                summary[k] = {"n":len(values),"p50":values[math.ceil(.5*len(values))-1],"p95":values[math.ceil(.95*len(values))-1],"p99":values[math.ceil(.99*len(values))-1]}
         for key in ("foreground_hold_ms", "model_effort_ms", "model_family_menu_ms",
                     "model_selection_read_ms", "model_menu_close_ms", "model_control_wait_ms",
-                    "privacy_validation_ms"):
+                    "privacy_validation_ms","fresh_view_probe_ms","draft_recovery_ms",
+                    "identity_wait_ms","dom_ack_wait_ms","anchor_ack_probe_ms",
+                    "send_dom_roundtrip_ms","send_dom_js_ms","send_dom_check_ms","send_dom_click_ms",
+                    "send_dom_outside_js_ms","send_dom_before_js_ms","send_dom_after_js_ms"):
             values = sorted(s[key] for s in successful if key in s)
             if values:
                 summary[key] = {"n":len(values),"p50":values[math.ceil(.5*len(values))-1],
-                                "p95":values[math.ceil(.95*len(values))-1]}
+                                "p95":values[math.ceil(.95*len(values))-1],"p99":values[math.ceil(.99*len(values))-1]}
         methods = Counter()
         for sample in successful:
             methods.update(sample.get("cdp_methods", {}))
@@ -228,4 +263,17 @@ class Runtime:
                     row[key] = round(value, 3)
             row["mean_total_ms"] = round(row["total_ms"] / row["attempts"], 3)
         dispatcher = self.dispatcher_status() if self.dispatcher_status else None
-        return web.json_response({"version":"kestrel-"+__version__,"cdp_methods_window":dict(methods),"cdp_method_timings_window":method_timings,"inflight":self.inflight,"limit":self.limit,"browser_workers_per_process":self.browser_workers,"execution_mode":self.execution_mode,**({"dispatcher":dispatcher} if dispatcher else {}),"queue_timeout_seconds":self.queue_seconds,"rejected":self.rejected,"statuses":dict(self.status),"window":len(self.samples),"success_latency":summary})
+        # Authenticated and bounded; only timings, opaque request IDs and
+        # fixed diagnostic categories. No prompts, URLs or browser payloads.
+        recent_fields = ("request_id","status","total_ms","navigation_ms","validation_ms",
+                         "request_to_send_ms","send_to_first_content_ms","finalization_ms",
+                         "foreground_activation_ms","foreground_wait_ms","composer_input_ms",
+                         "submit_ms","cdp_calls","pool_acquire_ms","send_ready_ms","send_dispatch_ms",
+                         "send_click_ms","ack_ms","ack_source","identity_wait_ms","dom_ack_wait_ms",
+                         "anchor_ack_probe_ms","fresh_view_path","fresh_view_probe_ms","draft_recovery_ms",
+                         "send_dom_roundtrip_ms","send_dom_js_ms","send_dom_check_ms","send_dom_click_ms",
+                         "send_dom_outside_js_ms","send_dom_before_js_ms","send_dom_after_js_ms",
+                         "cdp_error_count","cdp_errors","timeout_stage")
+        recent = [{k: sample[k] for k in recent_fields if k in sample}
+                  for sample in list(self.samples)[-32:]]
+        return web.json_response({"version":"kestrel-"+__version__,"runtime_update":15,"runtime_revision":"15.1","recent_requests":recent,"cdp_methods_window":dict(methods),"cdp_method_timings_window":method_timings,"inflight":self.inflight,"limit":self.limit,"browser_workers_per_process":self.browser_workers,"execution_mode":self.execution_mode,**({"dispatcher":dispatcher} if dispatcher else {}),"queue_timeout_seconds":self.queue_seconds,"timeout_stages":dict(Counter(s["timeout_stage"] for s in self.samples if "timeout_stage" in s)),"rejected":self.rejected,"statuses":dict(self.status),"window":len(self.samples),"success_latency":summary})

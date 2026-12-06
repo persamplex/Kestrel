@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.25 — Update 11–15.1 (2026-12-06)
+
+- Synchronize the verified deployed Python runtime through Update 15.1, including text-only API contract, stage deadlines, unbounded generation observation with transport checks, and authenticated health endpoints.
+- Add strict warm-blank verification, owned-target recycling, bounded same-target recovery/quarantine and guarded supervisor restart budgeting.
+- Prioritize request admission and submission, adapt maintenance concurrency to CPU/RAM and demand, coalesce reset readiness observation, and combine guarded DOM activation without replaying uncertain sends.
+- Report capacity starvation, maintenance limits and resource observations without treating shared container metrics as per-tab attribution.
+- Fix a legacy non-recycling TTL deadlock: an expired idle owner is retired even when the same session is waiting, while active leases remain protected.
+- Refresh old SPA mocks for the combined readiness snapshot; add Update 12–15.1 regression and Chromium fixture tests.
+- Record sanitized live observations and limitations; 10/10 correct responses in one operator-run sample, but near-deadline acquisition and pressure evictions remain.
+- Package version stays 0.4.25; runtime revision is 15.1. No production-readiness guarantee or live model test is implied by source publication.
+
 ## 0.4.25 — Update 09 / Update 10 (2026-12-06)
 
 - Reconcile runtime source through Update 10, including dispatcher wakeups, owned-pool readiness, lifecycle diagnostics and per-method CDP timings.

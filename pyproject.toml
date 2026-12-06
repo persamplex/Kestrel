@@ -22,8 +22,8 @@ dependencies = [
 chatgpt-web2api = "chatgpt_web2api.__main__:main"
 
 [project.urls]
-Repository = "https://github.com/persamplex/chatgpt2api"
-Issues = "https://github.com/persamplex/chatgpt2api/issues"
+Repository = "https://github.com/persamplex/Kestrel"
+Issues = "https://github.com/persamplex/Kestrel/issues"
 
 [tool.setuptools.dynamic]
 version = {attr = "chatgpt_web2api.__version__"}

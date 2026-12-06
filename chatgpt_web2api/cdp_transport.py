@@ -168,15 +168,19 @@ class CDPTransport:
         stats = {"start": time.monotonic_ns()} if timed or measured else None
         if stats is not None:
             self._timed[mid] = stats
-        outcome = "error"
+        outcome = "transport_error"
+        deadline=time.monotonic()+timeout
         try:
-            await d._ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}, separators=(",", ":")))
+            async with asyncio.timeout(timeout):
+                await d._ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}, separators=(",", ":")))
             if stats is not None:stats["sent"]=time.monotonic_ns()
         except BaseException as e:
             if measured:
-                record_cdp_timing(method, stats, "error")
+                record_cdp_timing(method, stats, "cancelled" if isinstance(e,asyncio.CancelledError) else "transport_error")
             self._timed.pop(mid,None)
             d._pending.pop(mid, None)
+            if not fut.done():
+                fut.cancel()
             if not isinstance(e,Exception):raise
             if _retry and self._should_reconnect(e):
                 logger.warning("CDP send failed (%s); reconnecting and retrying once", e)
@@ -184,8 +188,9 @@ class CDPTransport:
                 return await self._cdp(method, params, timeout, _retry=False)
             raise
         try:
-            result=await asyncio.wait_for(fut, timeout)
-            outcome = "error" if "error" in result else "ok"
+            result=await asyncio.wait_for(fut,max(0,deadline-time.monotonic()))
+            outcome = ("protocol_error" if "error" in result else
+                       "javascript_exception" if method=="Runtime.evaluate" and result.get("result",{}).get("exceptionDetails") else "ok")
             if timed and "resolved" in stats:
                 end=time.monotonic_ns()
                 logger.info("V10 CDP timing %s",json.dumps({
@@ -194,7 +199,11 @@ class CDPTransport:
                     "caller_resume_ms":round((end-stats["resolved"])/1e6,3)}))
             return result
         except TimeoutError:
+            outcome = "timeout"
             raise TimeoutError(f"CDP timeout: {method}") from None
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
         finally:
             if measured:
                 record_cdp_timing(method, stats, outcome)

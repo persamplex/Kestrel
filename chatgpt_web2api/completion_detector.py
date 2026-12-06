@@ -286,7 +286,7 @@ class CompletionDetector:
         self,
         *,
         initial_count: int,
-        timeout: float,
+        timeout: float | None,
         turn_anchor,
         dom_baseline=None,
         prompt="",
@@ -341,6 +341,36 @@ class CompletionDetector:
         model_class = classify_model(model) if model else "default"
         # P1: budgets default to legacy behavior when not provided (back-compat).
         use_two_state = budgets is not None
+        unlimited = timeout is None
+        next_health = time.monotonic()+10 if unlimited else 0.0
+        target = getattr(d,"target_id",None)
+
+        async def watch_transport():
+            nonlocal next_health
+            if not unlimited:
+                return
+            # The fast response path avoids additional CDP roundtrips.
+            if not target or d.target_id!=target or not d.is_connected:
+                raise RuntimeError("Response observation lost its owned target")
+            if time.monotonic()<next_health:
+                return
+            next_health=time.monotonic()+10
+            # This deadline is for a browser command, not the model response.
+            # Never reconnect to a replacement target or resubmit a prompt.
+            async with asyncio.timeout(6):
+                reply=await d._cdp("Target.getTargetInfo",{},timeout=5,_retry=False)
+            if reply.get("result",{}).get("targetInfo",{}).get("targetId")!=target:
+                raise RuntimeError("Response observation target identity lost")
+            async with asyncio.timeout(6):
+                page=await d._cdp("Runtime.evaluate",{
+                    "expression":"(()=>({origin:location.origin,challenge:!!document.querySelector('#challenge-form,#cf-challenge-running,iframe[src*=\"challenges.cloudflare.com\"]'),login:!!document.querySelector('button[data-testid=login-button]')}))()",
+                    "returnByValue":True,"awaitPromise":False},timeout=5,_retry=False)
+            flags=page.get("result",{}).get("result",{}).get("value")
+            if not isinstance(flags,dict) or flags.get("origin")!="https://chatgpt.com":
+                raise RuntimeError("Response observation page no longer verified")
+            if flags.get("challenge") or flags.get("login"):
+                raise AuthExpiredError("Browser authentication or verification required")
+
 
         # Reset per-call results surfaced to the driver tail.
         self.last_dom_text = ""
@@ -355,7 +385,7 @@ class CompletionDetector:
         # whole deadline. Slow-but-progressing generations (image render,
         # deep-research thinking) keep resetting the stall clock and are
         # allowed the full timeout.
-        deadline = time.monotonic() + timeout
+        deadline = float("inf") if unlimited else time.monotonic() + timeout
         last_node_count = initial_count
         last_progress = time.monotonic()
         from .turn_dom import probe
@@ -371,11 +401,12 @@ class CompletionDetector:
         previous_observation = None
         logger.info("Response observer started (revision 2; reflex=%s)", reflex_enabled)
         while time.monotonic() < deadline:
+            await watch_transport()
             bundled = False
             snapshot = None
             if reflex_enabled and dom_baseline is not None:
                 try:
-                    wait_ms = max(0, min(350, int((deadline-time.monotonic())*1000)))
+                    wait_ms = max(0, min(350, int(min(0.35,deadline-time.monotonic())*1000)))
                     raw = await d._js_strict(observation_expression(
                         probe(dom_baseline, prompt, pinned, getattr(turn_anchor, "captured_user_message_id", None), pinned_dom_anchor),
                         previous_observation, wait_ms))
@@ -484,7 +515,7 @@ class CompletionDetector:
                 last_progress = time.monotonic()
             if current_count > initial_count:
                 break
-            if time.monotonic() - last_progress > PHASE_STALL_SECONDS:
+            if not unlimited and time.monotonic() - last_progress > PHASE_STALL_SECONDS:
                 raise GenerationStuckError("phase_1_appear", time.monotonic() - last_progress)
             await asyncio.sleep(0.5)
         else:
@@ -539,7 +570,7 @@ class CompletionDetector:
         # captured from the message's innerText (which IS populated during
         # streaming) rather than .markdown textContent (which lags).
         last_change_time = time.monotonic()
-        deadline = time.monotonic() + timeout
+        deadline = float("inf") if unlimited else time.monotonic() + timeout
         # P1: two-state phase-2 machine. phase_2_start tracks total observation
         # time for the hard cap; first_content_seen tracks whether we've
         # transitioned from awaiting_first_content to streaming_after_first_content.
@@ -566,6 +597,7 @@ class CompletionDetector:
         # check can fire. See _get_live_conversation_id_best_effort.
         last_conv_id_probe = 0.0
         while time.monotonic() < deadline:
+            await watch_transport()
             try:
                 result = await d._js_strict(
                     "(function() {"
@@ -850,7 +882,9 @@ class CompletionDetector:
             # generation actually finished (field-verified case). Only if
             # reconciliation finds no completion do we raise a structured
             # GenerationStuckError.
-            if use_two_state:
+            if unlimited:
+                pass  # transport health, not elapsed generation time, governs
+            elif use_two_state:
                 elapsed_since_progress = time.monotonic() - last_change_time
                 elapsed_total = time.monotonic() - phase_2_start
 
