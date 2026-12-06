@@ -1,0 +1,122 @@
+"""Adaptive warm spare for owned local fixtures. Never evict unexpired sessions."""
+import asyncio
+import time
+from contextlib import asynccontextmanager
+
+class DynamicPool:
+    def __init__(self,browser,*,capacity=12,idle_seconds=300,memory_ratio=lambda:0,
+                 high=.80,low=.65,clock=time.monotonic,poll=.1):
+        if capacity<2 or idle_seconds<=0 or not 0<low<high<1: raise ValueError("limits")
+        self.browser=browser; self.capacity=capacity; self.idle_seconds=idle_seconds
+        self.memory_ratio=memory_ratio; self.high=high; self.low=low; self.clock=clock; self.poll=poll
+        self.cv=asyncio.Condition(); self.owners={}; self.last_used={}; self.leased=set()
+        self.spare=None; self.next_slot=0; self.worker=None; self.closed=False
+        self.pressure=False; self.evictions=0; self.created=0; self.hits=0; self.warm_hits=0
+        self.peak_tabs=0; self.prepare_failures=0; self.cleanup_failures=0
+        self.creating=False
+    def _pressure(self):
+        ratio=self.memory_ratio()
+        if ratio>=self.high: self.pressure=True
+        elif ratio<=self.low: self.pressure=False
+    async def start(self):
+        async with self.cv:
+            if self.closed: raise RuntimeError("closed")
+            if self.worker is None: self.worker=asyncio.create_task(self._maintain())
+            self.cv.notify_all()
+    async def wait_ready(self,timeout=15):
+        await self.start()
+        async with asyncio.timeout(timeout):
+            async with self.cv:
+                await self.cv.wait_for(lambda:self.closed or self.spare is not None)
+                if self.closed: raise RuntimeError("closed")
+    async def _maintain(self):
+        while True:
+            action=None
+            async with self.cv:
+                if self.closed: return
+                self._pressure()
+                now=self.clock()
+                expired=next((s for s in sorted(self.last_used,key=self.last_used.get)
+                              if s not in self.leased and now-self.last_used[s]>=self.idle_seconds),None)
+                if expired is not None:
+                    self.owners.pop(expired,None); self.last_used.pop(expired,None)
+                    action=("drop",expired)
+                elif self.pressure and self.spare is not None:
+                    action=("drop",self.spare); self.spare=None
+                elif not self.pressure and self.spare is None and len(self.owners)<self.capacity:
+                    slot=self.next_slot; self.next_slot+=1; self.creating=True
+                    action=("create",slot)
+                else:
+                    try:
+                        async with asyncio.timeout(self.poll): await self.cv.wait()
+                    except TimeoutError: pass
+                    continue
+            kind,slot=action
+            if kind=="create":
+                try:
+                    async with asyncio.timeout(12):
+                        await self.browser.create(slot)
+                        await self.browser.prepare(slot)
+                except Exception:
+                    self.prepare_failures+=1
+                    await self._drop(slot)
+                    await asyncio.sleep(.2)
+                else:
+                    async with self.cv:
+                        self.created+=1; self.spare=slot
+                        self.peak_tabs=max(self.peak_tabs,len(self.browser.tabs))
+                finally:
+                    async with self.cv:
+                        self.creating=False; self.cv.notify_all()
+            else:
+                await self._drop(slot)
+                async with self.cv: self.cv.notify_all()
+    async def _drop(self,slot):
+        try:
+            async with asyncio.timeout(5): await self.browser.drop(slot)
+            self.evictions+=1
+        except Exception:
+            # Unknown browser state: stop accepting new contexts rather than leak indefinitely.
+            self.cleanup_failures+=1
+            async with self.cv:
+                self.closed=True; self.cv.notify_all()
+    async def acquire(self,session,timeout):
+        if session is None: raise ValueError("trusted session required")
+        await self.start()
+        async with asyncio.timeout(timeout):
+            async with self.cv:
+                while True:
+                    if self.closed: raise RuntimeError("closed")
+                    self._pressure()
+                    match=next((s for s,o in self.owners.items() if o==session),None)
+                    if match is not None:
+                        if match not in self.leased:
+                            self.leased.add(match); self.hits+=1; return match
+                    elif not self.pressure and self.spare is not None:
+                        slot=self.spare; self.spare=None
+                        self.owners[slot]=session; self.leased.add(slot); self.warm_hits+=1
+                        self.cv.notify_all(); return slot
+                    await self.cv.wait()
+    @asynccontextmanager
+    async def lease(self,*,session,timeout=30):
+        slot=await self.acquire(session,timeout)
+        failed=True
+        try:
+            yield slot,self.browser.tabs[slot][1]
+            failed=False
+        finally:
+            async with self.cv:
+                if not failed:
+                    self.leased.remove(slot); self.last_used[slot]=self.clock(); self.cv.notify_all()
+            if failed:
+                # Keep owner reserved while destroying ambiguous state.
+                await self._drop(slot)
+                async with self.cv:
+                    self.leased.discard(slot); self.owners.pop(slot,None)
+                    self.last_used.pop(slot,None); self.cv.notify_all()
+    async def close(self):
+        async with self.cv:
+            if self.leased: raise RuntimeError("active leases")
+            self.closed=True; self.cv.notify_all()
+        if self.worker: await self.worker
+        for slot in list(self.browser.tabs): await self._drop(slot)

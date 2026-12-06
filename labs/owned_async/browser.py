@@ -25,6 +25,23 @@ class LocalBrowser:
         await self.cdp.cmd("Target.disposeBrowserContext",{"browserContextId":self.contexts[slot]})
         self.tabs.pop(slot)
         self.contexts.pop(slot)
+    async def prepare(self,slot):
+        tid=self.tabs[slot][1]
+        sid=(await self.cdp.cmd("Target.attachToTarget",{"targetId":tid,"flatten":True}))["sessionId"]
+        q=self.cdp.events[sid]=asyncio.Queue()
+        try:
+            await self.cdp.cmd("Page.enable",sid=sid)
+            r=await self.cdp.cmd("Page.navigate",{"url":(self.path/"fixture.html").as_uri()},sid=sid)
+            if r.get("errorText"): raise RuntimeError("prepare navigation failed")
+            if "loaderId" in r:
+                async with asyncio.timeout(8):
+                    while (await q.get()).get("method")!="Page.loadEventFired": pass
+            r=await self.cdp.cmd("Runtime.evaluate",{"expression":"!!document.querySelector(\"#ready\")","returnByValue":True},sid=sid)
+            if r["result"].get("value") is not True: raise RuntimeError("fixture not ready")
+            self.navigations+=1
+        finally:
+            self.cdp.events.pop(sid,None)
+            await self.cdp.cmd("Target.detachFromTarget",{"sessionId":sid},timeout=3)
     async def work(self,tid,job):
         # All URLs and scripts are constant and owned by this harness.
         url=(self.path/"fixture.html").as_uri()
