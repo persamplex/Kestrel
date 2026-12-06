@@ -351,6 +351,7 @@ class OwnedDriverBrowser:
         self.recycle_full_navigation = 0
         self.recycle_recovered = 0
         self.last_recycle_probe = None
+        self.last_prepare_probe = None
         mode = os.getenv("KESTREL_UI_EXECUTION_MODE", "foreground")
         if mode not in {"foreground", "background"}:
             raise ValueError("Invalid KESTREL_UI_EXECUTION_MODE")
@@ -431,6 +432,14 @@ class OwnedDriverBrowser:
                 self.guard.block_auth()
             if isinstance(exc,RateLimitError) and not getattr(exc,"local_cooldown",False):
                 self.guard.note_rate_limit(exc.retry_after)
+            from .draft_recovery import readiness_flags_expression
+            try:
+                flags=await driver._js_strict(readiness_flags_expression(),timeout=3)
+                if isinstance(flags,dict):
+                    self.last_prepare_probe={k:v for k,v in flags.items() if type(v) is bool}
+                    logger.warning("Warm preparation flags: %s",json.dumps(self.last_prepare_probe,sort_keys=True))
+            except Exception:
+                pass
             raise TransientPrepareFailure("Owned warm readiness not confirmed") from exc
 
     @staticmethod
@@ -800,6 +809,7 @@ class RestOwnedPool:
             "background_focus_setups": getattr(self.browser.foreground, "background_focus_setups", 0),
             "warm_focus_preparations": getattr(self.browser.foreground, "warm_focus_preparations", 0),
             "warm_draft_recoveries": self.browser.warm_draft_recoveries,
+            "last_prepare_probe":self.browser.last_prepare_probe,
             "warm_blank_verified": self.browser.warm_blank_verified,
             "foreground_activations": self.browser.foreground.activations,
             "foreground_focus_reuses": self.browser.foreground.focus_reuses,

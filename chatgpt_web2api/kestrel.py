@@ -272,9 +272,9 @@ class Runtime:
             sample.update(_audit_response(response))
             sample.update(trace.get("bridge_stream_error",{}))
             for key in ("json_bridge","bridge_ignored_parameters","bridge_ignored_message_fields","bridge_invalid_first_response","bridge_repair_attempted","bridge_repair_succeeded",
-                        "bridge_validation","bridge_attempts","bridge_finish_reason","bridge_tool_call_count","bridge_response_chars","bridge_initial_failure_reason","bridge_failure_reason"):
+                        "bridge_validation","bridge_attempts","bridge_finish_reason","bridge_tool_call_count","bridge_response_chars","bridge_initial_reply_shape","bridge_repair_reply_shape","bridge_initial_failure_reason","bridge_failure_reason"):
                 if key in trace:sample[key]=trace[key]
-            sample["http_status"]=response.status if response is not None else None
+            sample["http_status"]=response.status if response is not None else trace.get("bridge_stream_http_status")
             sample["submission_state"]=("acknowledged" if "acknowledged" in stamps else "submitted" if "submitted" in stamps
                                         else "uncertain" if "send_start" in stamps else "not_submitted")
             sample.update(request_id=trace["id"], cdp_calls=trace["cdp_calls"], status=status,
@@ -292,7 +292,7 @@ class Runtime:
             logger.info("Kestrel request id=%s timings=%s",trace["id"],sample)
             result_keys=("http_status","total_ms","submission_state","cdp_calls","body_shape_observed","json_bridge",
                          "bridge_validation","bridge_ignored_parameters","bridge_ignored_message_fields","bridge_attempts","bridge_finish_reason",
-                         "bridge_tool_call_count","bridge_response_chars","bridge_initial_failure_reason","bridge_failure_reason",
+                         "bridge_tool_call_count","bridge_response_chars","bridge_initial_reply_shape","bridge_repair_reply_shape","bridge_initial_failure_reason","bridge_failure_reason",
                          "bridge_repair_attempted","bridge_repair_succeeded","error_code","error_param","error_type","timeout_stage")
             logger.info("API result id=%s status=%s details=%s",trace["id"],status,
                         json.dumps({k:sample[k] for k in result_keys if k in sample},ensure_ascii=True,separators=(",",":")))
@@ -353,8 +353,8 @@ class Runtime:
                          "request_shape","error_code","error_param","error_type","json_bridge",
                          "bridge_ignored_parameters","bridge_ignored_message_fields","bridge_invalid_first_response","bridge_repair_attempted","bridge_repair_succeeded",
                          "http_status","submission_state","bridge_validation","bridge_attempts","bridge_finish_reason",
-                         "bridge_tool_call_count","bridge_response_chars","bridge_initial_failure_reason","bridge_failure_reason")
+                         "bridge_tool_call_count","bridge_response_chars","bridge_initial_reply_shape","bridge_repair_reply_shape","bridge_initial_failure_reason","bridge_failure_reason")
         recent = [{k: sample[k] for k in recent_fields if k in sample}
                   for sample in list(self.samples)[-32:]]
         from .json_bridge import enabled
-        return web.json_response({"version":"kestrel-"+__version__,"runtime_update":15,"runtime_revision":"15.2.2","json_bridge_enabled":enabled(),"recent_requests":recent,"cdp_methods_window":dict(methods),"cdp_method_timings_window":method_timings,"inflight":self.inflight,"limit":self.limit,"browser_workers_per_process":self.browser_workers,"execution_mode":self.execution_mode,**({"dispatcher":dispatcher} if dispatcher else {}),"queue_timeout_seconds":self.queue_seconds,"timeout_stages":dict(Counter(s["timeout_stage"] for s in self.samples if "timeout_stage" in s)),"rejected":self.rejected,"statuses":dict(self.status),"window":len(self.samples),"success_latency":summary})
+        return web.json_response({"version":"kestrel-"+__version__,"runtime_update":15,"runtime_revision":"15.2.4","json_bridge_enabled":enabled(),"recent_requests":recent,"cdp_methods_window":dict(methods),"cdp_method_timings_window":method_timings,"inflight":self.inflight,"limit":self.limit,"browser_workers_per_process":self.browser_workers,"execution_mode":self.execution_mode,**({"dispatcher":dispatcher} if dispatcher else {}),"queue_timeout_seconds":self.queue_seconds,"timeout_stages":dict(Counter(s["timeout_stage"] for s in self.samples if "timeout_stage" in s)),"rejected":self.rejected,"statuses":dict(self.status),"window":len(self.samples),"success_latency":summary})

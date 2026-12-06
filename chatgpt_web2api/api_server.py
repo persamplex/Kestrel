@@ -569,12 +569,18 @@ class APIServer:
                     await self._check_circuit_or_recover()
 
                     now = time.monotonic()
-                    for key in [k for k,v in self._failed_requests.items() if v <= now]:
+                    for key in [k for k,v in self._failed_requests.items() if (v["expires"] if isinstance(v,dict) else v) <= now]:
                         self._failed_requests.pop(key, None)
                     if fingerprint in self._failed_requests:
-                        logger.warning("Repeated failed request blocked before browser interaction")
-                        return web.json_response({"error": {"message": "Duplicate of a recently failed request",
-                            "type": "invalid_request_error", "code": "duplicate_failed_request"}},
+                        prior=self._failed_requests[fingerprint]
+                        prior=prior if isinstance(prior,dict) else {"expires":prior,"code":"unknown"}
+                        code=prior["code"]
+                        remaining=max(1,int(prior["expires"]-now)+1)
+                        audit_event("duplicate_blocked",original_error_code=code,original_request_id=prior.get("request_id"),remaining_seconds=remaining)
+                        logger.warning("Repeated failed request blocked before browser interaction; original_error=%s",code)
+                        return web.json_response({"error": {"message": "Duplicate of a recently failed request (original error: "+code+")",
+                            "type": "invalid_request_error", "code": "duplicate_failed_request","param":None,
+                            "original_error_code":code,"original_request_id":prior.get("request_id"),"remaining_seconds":remaining}},
                             status=422, headers={"x-should-retry":"false"})
                     try:
                         async with AsyncExitStack() as ui_stack:
@@ -634,10 +640,10 @@ class APIServer:
                     except (Exception, asyncio.CancelledError) as exc:
                         self._warm_state.invalidate()
                         self._recovery.mark_failed(exc)
-                        self._failed_requests[fingerprint] = time.monotonic() + 300
+                        self._remember_failed(fingerprint,exc)
                         raise
                     self._recovery.mark_failed(RuntimeError("stream failed"))
-                    self._failed_requests[fingerprint] = time.monotonic() + 300
+                    self._remember_failed(fingerprint)
                     return response
 
         except Exception as e:
@@ -653,6 +659,17 @@ class APIServer:
                     "type":"server_error","code":"browser_error"}},status=500)
             response.headers["x-should-retry"] = "false"
             return response
+
+    def _remember_failed(self,fingerprint,exc=None):
+        from .json_bridge import BridgeError
+        from .cdp_driver import SendReadinessError
+        trace=active_trace.get() or {}
+        code=trace.get("bridge_stream_error",{}).get("error_code")
+        if not code:
+            code=("invalid_model_json" if isinstance(exc,BridgeError) else
+                  "send_readiness_error" if isinstance(exc,SendReadinessError) else
+                  "cancelled" if isinstance(exc,asyncio.CancelledError) else "browser_error")
+        self._failed_requests[fingerprint]={"expires":time.monotonic()+300,"code":code,"request_id":trace.get("id")}
 
     async def _check_circuit_or_recover(self) -> None:
         """Fail-fast if a breaker is open, with one exception: if AUTH_EXPIRED
@@ -698,6 +715,10 @@ class APIServer:
         """
         from .model_modes import ModeUnavailable, ModelPickerUnavailable, ForegroundUnavailable
         from .json_bridge import BridgeError
+        from .cdp_driver import SendReadinessError
+        if isinstance(exc,SendReadinessError):
+            return web.json_response({"error":{"message":"Browser send readiness or acknowledgment could not be verified; no automatic replay",
+                "type":"server_error","code":"send_readiness_error","param":None}},status=503,headers={"x-should-retry":"false"})
         if isinstance(exc,BridgeError):
             return web.json_response({"error":{"message":"Browser did not return valid protocol JSON; no automatic replay",
                 "type":"server_error","code":"invalid_model_json","param":None}},status=502,headers={"x-should-retry":"false"})
@@ -879,7 +900,7 @@ class APIServer:
             return await self._bridge_collect(json.dumps(REPAIR,ensure_ascii=False,separators=(",",":")),model,timeout,response,repair=True)
 
     async def _bridge_response(self,request,model,text,timeout,body):
-        from .json_bridge import BridgeError,parse_reply,ignored
+        from .json_bridge import BridgeError,parse_reply,ignored,reply_shape
         from .model_modes import public_conversation_id
         d=self._driver
         initial_document=await d._js_strict("performance.timeOrigin",timeout=3) if self._using_temporary else None
@@ -899,12 +920,17 @@ class APIServer:
             response=web.StreamResponse(headers={**headers,"Cache-Control":"no-cache","X-Accel-Buffering":"no"})
             response.content_type="text/event-stream"
             await response.prepare(request)
+            if trace is not None:trace["bridge_stream_http_status"]=response.status
         def chunk(delta,finish=None,**extra):
             return {"id":cid,"object":"chat.completion.chunk","created":created,"model":model,
                     "choices":[{"index":0,"delta":delta,"logprobs":None,"finish_reason":finish}],
                     **({"usage":None} if include_usage else {}),**extra}
         try:
             raw=await self._bridge_collect(text,model,timeout,response)
+            trace=active_trace.get()
+            shape=reply_shape(raw)
+            if trace is not None:trace["bridge_initial_reply_shape"]=shape
+            audit_event("reply_shape",attempt="initial",shape=shape,chars=len(raw))
             try:
                 message,finish=parse_reply(raw,body)
             except BridgeError as exc:
@@ -915,6 +941,9 @@ class APIServer:
                 audit_event("json_validation",attempt="initial",outcome="invalid",reason=exc.reason)
                 try:
                     raw=await self._bridge_repair(identity,model,timeout,response)
+                    shape=reply_shape(raw)
+                    if trace is not None:trace["bridge_repair_reply_shape"]=shape
+                    audit_event("reply_shape",attempt="repair",shape=shape,chars=len(raw))
                     message,finish=parse_reply(raw,body)
                 except BridgeError as repair_error:
                     if trace is not None:trace["bridge_failure_reason"]=repair_error.reason

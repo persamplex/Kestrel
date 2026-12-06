@@ -1,7 +1,7 @@
-# Kestrel Update 15.2.2 — JSON bridge and diagnostics
+# Kestrel Update 15.2.4 — JSON bridge and diagnostics
 
 The package remains 0.4.25. The authenticated metrics endpoint reports runtime
-revision 15.2.2 and json_bridge_enabled. The JSON bridge is an experimental
+revision 15.2.4 and json_bridge_enabled. The JSON bridge is an experimental
 text adapter, not native provider tool calling or guaranteed structured output.
 Use only with authorized browser access; use supported APIs for production.
 
@@ -107,13 +107,46 @@ sensitive conversation/tool data; delete them explicitly when no longer
 needed. Never commit or publish captures, browser profile data or credentials.
 The five-minute limit applies to arming, not retention.
 
+## Reply format and draft recovery
+
+The JSON decoder accepts a single complete JSON code fence as well as a raw
+object. It still rejects arbitrary prose, concatenated objects, and invalid
+function calls. Reply shape diagnostics do not contain response text. A
+duplicate rejection retains the original error code, request ID and remaining
+cooldown; this does not authorize an automatic replay.
+
+On a dedicated API browser profile, explicitly enable
+W2A_AUTO_ARCHIVE_DRAFT=1 to allow archive-first draft recovery. Extended
+recovery requires a verified owned target and the same document, fresh idle
+home view, signed-in editable composer and no attachments or active turns.
+Rendered text, raw text and HTML are each bounded to two million characters;
+serialized archives are capped at 16 MiB. Only supported textual markup and
+inline decorative SVG elements are eligible. Actual files, embedded media
+and unknown structures fail closed.
+
+Private archives are stored in /data/.draft-recovery with a 0700 directory and
+0600 files. The extended archive uses content-addressed, atomic publication;
+identical archives are verified before reuse. The archived HTML is data only,
+not safe-to-render HTML. Archive failures, changed text or selection failure
+prevent deletion. After archive verification, the native editor edit must
+produce a strictly verified blank composer before the tab is leased. No
+message is submitted by this operation. The adopted login tab is not directly
+edited, although browser-persisted draft state can be shared across tabs.
+Archives remain until the operator explicitly removes them.
+
+Check warm_draft_recoveries and last_prepare_probe in authenticated metrics,
+and look for Archived extended draft or Warm preparation flags in container
+logs. Live maintenance recovered a formatted 22,794-character draft with
+no model submission and restored four warm spares. This does not establish
+a live end-to-end OpenCode or model-output success rate.
+
 ## Verification
 
 Run the offline regression, lab and Chromium fixture commands from
 [Update 15.1 notes](update15.md), substituting the new image tag. With the
 bridge marker disabled in the fixture runtime, the tests exercise both
-legacy and explicitly enabled JSON modes. Expected: 214 REST passes,
-one skip, 32 lab passes and 17 Chromium checks. Fixtures include 136 messages,
+legacy and explicitly enabled JSON modes. Expected: 217 REST passes,
+one skip, 32 lab passes, the 17 existing Chromium checks and the extended-draft fixture. Fixtures include 136 messages,
 function calls, invalid output, one same-chat repair, uncertain-send refusal,
 SSE failure, request correlation, capture limits, response-object replay, text content parts and explicit refusals. No live model calls
 were performed during this maintenance release. Production suitability

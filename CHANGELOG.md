@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.25 — Update 15.2.3–15.2.4 (2026-12-06)
+
+- Accept one complete JSON code fence, preserve strict semantic validation, and report reply-shape categories without logging model text. Keep the one-repair limit and original failure code on duplicate rejection.
+- Extend explicitly enabled archive-first draft recovery on verified owned tabs to bounded large and formatted text, including inline rich-link icons. Preserve rendered text, raw text and HTML as private JSON before a guarded native edit; never render or execute archived HTML.
+- Deduplicate identical extended archives with atomic publication and verified contents. Refuse attachments, embedded media, active turns, changed content, authentication challenges and unverified targets. Keep the original strict empty-composer guard.
+- Add warm preparation readiness diagnostics. Live no-send recovery preserved a 22,794-character formatted draft and restored all four warm spares. No live model response was generated during this maintenance.
+- Offline fixtures cover a 520,000-character draft, rich content, deduplication, changed snapshots, and unsafe recovery refusal. 217 REST passes, one skip, 32 lab passes, and the Chromium fixture suite.
+
 ## 0.4.25 — Update 15.2.2 (2026-12-06)
 
 - Normalize replayed message objects by role. Preserve text, assistant refusals and historical function-call IDs/arguments. Omit response-only and client metadata (e.g. annotations or reasoning_content) from browser prompts; report bounded omitted paths in headers and metrics.

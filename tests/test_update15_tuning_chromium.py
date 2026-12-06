@@ -17,7 +17,7 @@ async def main():
      break
     except Exception:await asyncio.sleep(.2)
    else:raise RuntimeError('Chromium not ready')
-  async with websockets.connect(next(x['webSocketDebuggerUrl'] for x in pages if x['type']=='page')) as w:
+  async with websockets.connect(next(x['webSocketDebuggerUrl'] for x in pages if x['type']=='page'),max_size=100*1024*1024) as w:
    mid=0
    async def call(method,params):
     nonlocal mid
@@ -102,6 +102,59 @@ async def main():
    val=(await call("Runtime.evaluate",{"expression":observer_expression(pred,1500,coalesce=True),"returnByValue":True,"awaitPromise":True})).get("result",{}).get("value")
    assert val is True
    print("Strict blank and coalesced readiness PASS",flush=True)
+
+   # Exercise actual archive-first rich-draft recovery with local Chromium.
+   from pathlib import Path
+   from unittest.mock import patch
+   from chatgpt_web2api import draft_recovery as dr
+   local="http://127.0.0.1:8888"
+   class LocalDriver:
+    has_owned_target=True
+    async def _js_strict(self,expr,timeout=8):
+     v=(await call("Runtime.evaluate",dict(expression=expr.replace("https://chatgpt.com",local),returnByValue=True,awaitPromise=True))).get("result",{}).get("value")
+     return v
+    async def _cdp(self,method,params,**kwargs):
+     return {"result":await call(method,params)}
+   d=LocalDriver()
+   archive_root=Path(path)/"fixture-archives"
+   original_archive=dr.archive_extended
+   rich="<p>"+("fixture text "*2200)+"<span contenteditable='false'><svg width='10' height='10'><path d='M0 0 L1 1'/></svg></span></p>"
+   async def fill(fragment,extra=""):
+    await js("document.body.innerHTML="+json.dumps('<button aria-label="Select ChatGPT model">Model</button><form><div contenteditable="true" role="textbox" id="prompt-textarea" style="width:300px;min-height:80px">'+fragment+'</div>'+extra+'</form>'))
+   await fill(rich)
+   snap=(await dr.inspect_fresh_or_draft(d,False))["draft"]
+   assert snap["kind"]=="extended" and len(snap["raw"])>22000
+   with patch.object(dr,"enabled",return_value=True),patch.object(dr,"archive_extended",side_effect=lambda s,t:original_archive(s,t,archive_root)):
+    assert await dr.recover_plain_draft(d,False,snapshot=snap,identity_check=lambda:None)
+    assert (await dr.inspect_fresh_or_draft(d,False))["blank"]
+    saved=list(archive_root.glob("extended-*.json"))
+    assert len(saved)==1 and saved[0].stat().st_mode&0o777==0o600
+    archived=json.loads(saved[0].read_text())
+    assert archived["html"]==snap["html"] and archived["raw"]==snap["raw"]
+    # Reappearance of the identical draft doesn't create duplicate archives.
+    await fill(rich)
+    assert await dr.recover_plain_draft(d,False,identity_check=lambda:None)
+    assert len(list(archive_root.glob("extended-*.json")))==1
+    await fill("<p>"+("fixture "*65000)+"</p>")
+    assert await dr.recover_plain_draft(d,False,identity_check=lambda:None)
+    assert (await dr.inspect_fresh_or_draft(d,False))["blank"]
+    # Change after the original snapshot must fail closed.
+    await fill(rich)
+    prior=(await dr.inspect_fresh_or_draft(d,False))["draft"]
+    await js("document.querySelector('#prompt-textarea p').append('changed')")
+    assert not await dr.recover_plain_draft(d,False,snapshot=prior,identity_check=lambda:None)
+    assert await js("document.querySelector('#prompt-textarea').textContent.endsWith('changed')")
+    # Non-owned target cannot clear extended content.
+    d.has_owned_target=False
+    assert not await dr.recover_plain_draft(d,False,identity_check=lambda:None)
+    d.has_owned_target=True
+    for extra in ('<span data-testid="attachment">file</span>','<div data-testid="stop-button"></div>','<div data-message-author-role="user"></div>'):
+     await fill(rich,extra)
+     state=await dr.inspect_fresh_or_draft(d,False)
+     assert not state["blank"] and state["draft"] is None
+    await fill(rich+"<img src='data:image/png;base64,AA=='>")
+    assert (await dr.inspect_fresh_or_draft(d,False))["draft"] is None
+   print("Extended rich draft: archive, exact clear, deduplication, changed snapshot and unsafe guards PASS",flush=True)
 
  finally:
   chrome.terminate();await chrome.wait();await runner.cleanup();shutil.rmtree(path,ignore_errors=True)

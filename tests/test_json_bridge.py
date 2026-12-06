@@ -42,6 +42,23 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaises(bridge.BridgeError):bridge.parse_reply(json.dumps({"content":"{}","tool_calls":[]}),body)
         body["response_format"]["json_schema"]["schema"]={"$ref":"https://example.invalid/schema"}
         self.assertEqual(bridge.validate(body).status,400)
+    def test_single_complete_json_fence_and_text_envelope(self):
+        fence=chr(96)*3
+        for text in (fence+"json\n"+ANSWER+"\n"+fence,
+                     fence+"\n"+ANSWER+"\n"+fence):
+            # Real newline, not a JSON string containing a literal backslash.
+            text=text.replace("\\n","\n")
+            self.assertEqual(bridge.reply_shape(text),"json_fence")
+            msg,finish=bridge.parse_reply(text,BODY)
+            self.assertEqual(finish,"stop")
+            self.assertEqual(msg["content"],"fixture answer")
+        self.assertEqual(bridge.parse_reply(json.dumps({"content":"answer"}),BODY)[0]["content"],"answer")
+        for text in ("before "+ANSWER, ANSWER+" after", ANSWER+ANSWER,
+                     fence+"json\n"+ANSWER+"\n"+fence+" after"):
+            with self.assertRaises(bridge.BridgeError):bridge.parse_reply(text,BODY)
+        with self.assertRaises(bridge.BridgeError):
+            bridge.parse_reply(json.dumps({"content":"answer"}),{**BODY,"tool_choice":"required"})
+
     def test_response_metadata_roundtrip_and_fields(self):
         msgs=[{"role":"user","content":"fixture"},
               {"role":"assistant","content":"reply","refusal":None,"annotations":[],
@@ -205,6 +222,27 @@ class BridgeHTTPTests(fixture.OwnedPoolTests):
         r=await self.bridge_post({**BODY,"stream":False})
         self.assertEqual(r.status,502);self.assertEqual(len(self.sent),2)
         self.assertEqual((await r.json())["error"]["code"],"invalid_model_json")
+    async def test_bridge_fence_does_not_send_repair(self):
+        fence=chr(96)*3
+        self.responses=[fence+"json\n"+ANSWER+"\n"+fence]
+        r=await self.bridge_post({**BODY,"stream":False})
+        self.assertEqual(r.status,200)
+        self.assertEqual(len(self.sent),1)
+        self.assertEqual(self.api._kestrel.samples[-1]["bridge_initial_reply_shape"],"json_fence")
+
+    async def test_bridge_duplicate_reports_original_failure(self):
+        self.responses=["plain answer","plain repair"]
+        body={**BODY,"stream":False}
+        r=await self.bridge_post(body);self.assertEqual(r.status,502)
+        request_id=r.headers["X-Request-ID"]
+        r=await self.bridge_post(body);self.assertEqual(r.status,422)
+        error=(await r.json())["error"]
+        self.assertEqual(error["code"],"duplicate_failed_request")
+        self.assertEqual(error["original_error_code"],"invalid_model_json")
+        self.assertEqual(error["original_request_id"],request_id)
+        self.assertGreater(error["remaining_seconds"],0)
+        self.assertEqual(len(self.sent),2)
+
     async def test_bridge_uncertain_send_never_replayed(self):
         self.responses=[SendReadinessError("uncertain")]
         r=await self.bridge_post({**BODY,"stream":False})
