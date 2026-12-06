@@ -161,22 +161,25 @@ class Dispatcher:
     def _eligible(self):
         return next((j for j in self.pending if j.session not in self.active),None)
 
-    def _can_dispatch(self):
-        return self.closed or (len(self.active) < self.target_workers() and self._eligible() is not None)
-
     async def _worker(self, worker):
         while True:
             async with self.condition:
-                # The periodic check observes changing cgroup pressure even
-                # without a new request. Existing jobs are never cancelled to scale down.
-                while not self._can_dispatch():
+                while True:
+                    if self.closed:
+                        return
+                    job = self._eligible() if len(self.active) < self.workers else None
+                    if job is None:
+                        # Only admission or release can make a job eligible.
+                        await self.condition.wait()
+                        continue
+                    if len(self.active) < self.target_workers():
+                        break
+                    # Pressure may recover without a queue or lease event.
                     try:
                         async with asyncio.timeout(.25):
                             await self.condition.wait()
                     except TimeoutError:
                         pass
-                if self.closed: return
-                job = self._eligible()
                 self.pending.remove(job)
                 self.active.add(job.session)
                 self.peak_active_workers=max(self.peak_active_workers,len(self.active))

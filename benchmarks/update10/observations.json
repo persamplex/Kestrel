@@ -1,0 +1,65 @@
+{
+  "observed_date": "2026-12-06",
+  "kind": "operator-reported live deployment samples",
+  "environment": {
+    "chromium": "156.0.8078.129",
+    "cpu_limit": 4,
+    "memory_limit_bytes": 2684354560,
+    "max_workers": 2,
+    "max_tabs": 2,
+    "warm_spares_at_start": 2
+  },
+  "parallel": {
+    "update09": {
+      "worker_seconds": [
+        10.038373,
+        15.59106
+      ],
+      "wall_seconds": 15.629,
+      "request_to_send_p95_ms": 9068.342,
+      "foreground_wait_p95_ms": 4139.516,
+      "model_validation_p95_ms": 1398.879,
+      "composer_input_p95_ms": 443.937,
+      "send_to_first_content_p95_ms": 6466.858,
+      "cdp_calls": 83,
+      "success": 2
+    },
+    "update10": {
+      "worker_seconds": [
+        10.312606,
+        10.744872
+      ],
+      "wall_seconds": 10.776,
+      "request_to_send_p95_ms": 5065.865,
+      "foreground_wait_p95_ms": 0.049,
+      "model_validation_p95_ms": 1006.421,
+      "composer_input_p95_ms": 752.529,
+      "send_to_first_content_p95_ms": 6471.794,
+      "cdp_calls": 84,
+      "success": 2,
+      "background_activations": 2,
+      "peak_background_leases": 2,
+      "foreground_activations": 0,
+      "page_bring_to_front": 0,
+      "foreground_failures": 0,
+      "affinity_failures": 0
+    }
+  },
+  "conversation_reuse": {
+    "new_chat_seconds": 9.106858,
+    "same_chat_seconds": 4.416814,
+    "same_conversation": true,
+    "context_preserved": true,
+    "affinity_reuses": 1,
+    "acquire_affinity_ms": 0.578,
+    "affinity_failures": 0,
+    "foreground_activations": 0
+  },
+  "caveats": [
+    "One paired run per update and one new/follow-up conversation pair; no statistical generalization.",
+    "End-to-end latency includes destination response time and network/observation delay.",
+    "Stage percentiles are not additive or attributable to individual requests.",
+    "The follow-up prompt differs from the initial prompt; total latency savings cannot be fully attributed to page reuse.",
+    "Raw prompts, identifiers, account information and credentials are omitted."
+  ]
+}

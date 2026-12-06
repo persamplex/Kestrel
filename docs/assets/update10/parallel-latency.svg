@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="273" viewBox="0 0 820 273" role="img" aria-labelledby="title description">
+<title id="title">Parallel requests: 31.05% lower wall time</title><desc id="description">Two concurrent requests; two ready pages at start. Single observed pair per update; 45.04% higher observed pair throughput.</desc>
+<rect width="100%" height="100%" rx="14" fill="#101827"/>
+<text x="30" y="39" fill="#f3f6fb" font-size="24" font-weight="700" font-family="system-ui,sans-serif">Parallel requests: 31.05% lower wall time</text>
+<text x="30" y="65" fill="#a9b8cb" font-size="13" font-family="system-ui,sans-serif">Two concurrent requests; two ready pages at start.</text>
+<line x1="228.0" y1="91" x2="228.0" y2="215" stroke="#314159" stroke-dasharray="3 4"/>
+<text x="228.0" y="87" text-anchor="middle" fill="#91a2ba" font-family="system-ui,sans-serif" font-size="11">0 s</text>
+<line x1="338.0" y1="91" x2="338.0" y2="215" stroke="#314159" stroke-dasharray="3 4"/>
+<text x="338.0" y="87" text-anchor="middle" fill="#91a2ba" font-family="system-ui,sans-serif" font-size="11">4 s</text>
+<line x1="448.0" y1="91" x2="448.0" y2="215" stroke="#314159" stroke-dasharray="3 4"/>
+<text x="448.0" y="87" text-anchor="middle" fill="#91a2ba" font-family="system-ui,sans-serif" font-size="11">8 s</text>
+<line x1="558.0" y1="91" x2="558.0" y2="215" stroke="#314159" stroke-dasharray="3 4"/>
+<text x="558.0" y="87" text-anchor="middle" fill="#91a2ba" font-family="system-ui,sans-serif" font-size="11">12 s</text>
+<line x1="668.0" y1="91" x2="668.0" y2="215" stroke="#314159" stroke-dasharray="3 4"/>
+<text x="668.0" y="87" text-anchor="middle" fill="#91a2ba" font-family="system-ui,sans-serif" font-size="11">16 s</text>
+<text x="30" y="125" fill="#e1e9f4" font-family="system-ui,sans-serif" font-size="14" font-weight="600">Update 09</text>
+<rect x="228" y="105" width="429.798" height="28" rx="4" fill="#8091a9"/>
+<text x="687" y="124" fill="#f3f6fb" font-family="system-ui,sans-serif" font-size="14" font-weight="700">15.629 s</text>
+<text x="30" y="181" fill="#e1e9f4" font-family="system-ui,sans-serif" font-size="14" font-weight="600">Update 10</text>
+<rect x="228" y="161" width="296.340" height="28" rx="4" fill="#34d399"/>
+<text x="687" y="180" fill="#f3f6fb" font-family="system-ui,sans-serif" font-size="14" font-weight="700">10.776 s</text>
+<text x="30" y="249" fill="#a9b8cb" font-family="system-ui,sans-serif" font-size="12">Single observed pair per update; 45.04% higher observed pair throughput.</text></svg>

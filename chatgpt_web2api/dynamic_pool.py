@@ -1,7 +1,11 @@
 """Adaptive pool with isolated leases and fail-closed cleanup."""
 import asyncio
+import logging
 import time
+from collections import Counter
 from contextlib import asynccontextmanager
+
+logger=logging.getLogger(__name__)
 
 class DynamicPool:
     def __init__(self,browser,*,capacity=12,idle_seconds=300,memory_ratio=lambda:0,
@@ -17,6 +21,20 @@ class DynamicPool:
         self.pressure=False; self.evictions=0; self.created=0; self.hits=0; self.warm_hits=0
         self.peak_tabs=0; self.peak_leased=0; self.prepare_failures=0; self.cleanup_failures=0
         self.creating=False; self.retiring=set()
+        self.lifecycle_counts=Counter()
+        self.lifecycle_timings={}
+        self.last_prepare_failure=None
+    def _record_timing(self, name, started):
+        elapsed=max(0.0,(time.monotonic()-started)*1000)
+        row=self.lifecycle_timings.setdefault(name,{"n":0,"total_ms":0.0,"max_ms":0.0,"last_ms":0.0})
+        row["n"]+=1
+        row["total_ms"]+=elapsed
+        row["max_ms"]=max(row["max_ms"],elapsed)
+        row["last_ms"]=elapsed
+    def diagnostics(self):
+        return {"last_prepare_failure":self.last_prepare_failure,"counts":dict(self.lifecycle_counts),"timings":{
+            name:{k:round(v,3) if isinstance(v,float) else v for k,v in row.items()}
+            for name,row in self.lifecycle_timings.items()}}
     @property
     def spare(self):
         return self.spares[0] if self.spares else None
@@ -52,10 +70,12 @@ class DynamicPool:
                 now=self.clock()
                 expired=next((s for s in sorted(self.last_used,key=self.last_used.get)
                               if s not in self.leased and s not in self.retiring and now-self.last_used[s]>=self.idle_seconds),None)
+                reason="idle_ttl"
                 if expired is None and self.evict_idle_on_demand and self._oldest_new_waiter() is not None and not self.spares and not self.creating and len(self.owners)>=self.capacity:
                     expired=next((s for s in sorted(self.last_used,key=self.last_used.get)
                                   if s not in self.leased and s not in self.retiring
                                   and self.owners[s] not in self.waiters),None)
+                    if expired is not None: reason="demand"
                 # For long-lived REST conversation affinity, reclaim an idle
                 # owner under pressure after spare tabs have been exhausted.
                 # Never retire an active lease or a conversation with a waiter.
@@ -64,10 +84,13 @@ class DynamicPool:
                     expired=next((s for s in sorted(self.last_used,key=self.last_used.get)
                                   if s not in self.leased and s not in self.retiring
                                   and self.owners[s] not in self.waiters),None)
+                    if expired is not None: reason="pressure_owner"
                 if expired is not None:
+                    self.lifecycle_counts["retire_"+reason]+=1
                     self.retiring.add(expired)
                     action=("drop",expired)
                 elif self.pressure and self.spare is not None:
+                    self.lifecycle_counts["retire_pressure_spare"]+=1
                     action=("drop",self.spares.pop())
                 elif not self.pressure and len(self.spares)<self.warm_spares and len(self.owners)+len(self.spares)<self.capacity and self._prepare_allowed():
                     slot=self.next_slot; self.next_slot+=1; self.creating=True
@@ -80,13 +103,28 @@ class DynamicPool:
             kind,slot=action
             if kind=="create":
                 created=False
+                lifecycle_started=time.monotonic()
+                self.lifecycle_counts["prepare_started"]+=1
                 try:
                     async with asyncio.timeout(self.create_timeout):
-                        await self.browser.create(slot)
+                        started=time.monotonic()
+                        try:
+                            await self.browser.create(slot)
+                        finally:
+                            self._record_timing("create",started)
                         created=True
-                        await self.browser.prepare(slot)
-                except Exception:
+                        started=time.monotonic()
+                        try:
+                            await self.browser.prepare(slot)
+                        finally:
+                            self._record_timing("prepare",started)
+                except Exception as exc:
                     self.prepare_failures+=1
+                    self.lifecycle_counts["prepare_failed"]+=1
+                    self.last_prepare_failure={"stage":"prepare" if created else "create",
+                                               "type":type(exc).__name__}
+                    logger.warning("Pool preparation failed: stage=%s type=%s",
+                                   self.last_prepare_failure["stage"],self.last_prepare_failure["type"])
                     if not created:
                         # A create timeout may have allocated an unknown context. Stop admission.
                         async with self.cv:
@@ -103,9 +141,11 @@ class DynamicPool:
                     async with self.cv:
                         self._pressure()
                         self.created+=1; self.spares.append(slot)
+                        self.lifecycle_counts["prepare_succeeded"]+=1
                         self.peak_tabs=max(self.peak_tabs,len(self.browser.tabs))
                 finally:
                     async with self.cv:
+                        self._record_timing("create_prepare_cycle",lifecycle_started)
                         self.creating=False; self.cv.notify_all()
             else:
                 await self._drop(slot)
@@ -114,6 +154,7 @@ class DynamicPool:
                         self.retiring.discard(slot); self.owners.pop(slot,None); self.last_used.pop(slot,None)
                     self.cv.notify_all()
     async def _drop(self,slot):
+        started=time.monotonic()
         try:
             async with asyncio.timeout(self.drop_timeout): await self.browser.drop(slot)
             self.evictions+=1
@@ -122,7 +163,10 @@ class DynamicPool:
             self.cleanup_failures+=1
             async with self.cv:
                 self.closed=True; self.cv.notify_all()
+        finally:
+            self._record_timing("drop",started)
     async def acquire(self,session,timeout):
+        started=time.monotonic()
         if session is None: raise ValueError("trusted session required")
         await self.start()
         async with asyncio.timeout(timeout):
@@ -130,6 +174,7 @@ class DynamicPool:
                 self.waiters[session]=self.waiters.get(session,0)+1
                 self.cv.notify_all()
                 try:
+                    waited=False
                     while True:
                         if self.closed: raise RuntimeError("closed")
                         self._pressure()
@@ -137,15 +182,20 @@ class DynamicPool:
                         if match is not None:
                             if match not in self.leased and match not in self.retiring:
                                 if self.clock()-self.last_used[match]<self.idle_seconds:
-                                    self.leased.add(match); self.peak_leased=max(self.peak_leased,len(self.leased)); self.hits+=1; self.last_activity=time.monotonic(); return match
+                                    self.leased.add(match); self.peak_leased=max(self.peak_leased,len(self.leased)); self.hits+=1; self.last_activity=time.monotonic(); self._record_timing("acquire_affinity",started); return match
                                 self.cv.notify_all()
                         elif (not self.pressure and self.spare is not None
                               and self._oldest_new_waiter()==session):
                             slot=self.spares.pop(0)
                             self.owners[slot]=session; self.leased.add(slot); self.peak_leased=max(self.peak_leased,len(self.leased)); self.warm_hits+=1
-                            self.last_activity=time.monotonic(); self.cv.notify_all(); return slot
+                            self.last_activity=time.monotonic(); self._record_timing("acquire_spare",started); self.cv.notify_all(); return slot
+                        if not waited:
+                            self.lifecycle_counts["acquire_waited"]+=1
+                            waited=True
                         await self.cv.wait()
                 finally:
+                    if waited:
+                        self._record_timing("acquire_waited",started)
                     self.waiters[session]-=1
                     if not self.waiters[session]: del self.waiters[session]
                     self.cv.notify_all()

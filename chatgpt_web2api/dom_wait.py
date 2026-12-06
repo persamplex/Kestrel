@@ -1,6 +1,5 @@
 """Bounded, event-driven DOM readiness for browser automation."""
 import asyncio
-import json
 import time
 
 
@@ -19,7 +18,9 @@ def observer_expression(predicate, timeout_ms):
         removeEventListener('resize', check);
         removeEventListener('focus', check, true);
         document.removeEventListener('visibilitychange', check);
+        document.removeEventListener('selectionchange', check);
         removeEventListener('transitionend', check, true);
+        for (const event of ['input','change','scroll','animationend','focusout']) removeEventListener(event,check,true);
         resolve(value);
       };
       const check = () => {
@@ -32,7 +33,9 @@ def observer_expression(predicate, timeout_ms):
       addEventListener('resize',check);
       addEventListener('focus',check,true);
       document.addEventListener('visibilitychange',check);
+      document.addEventListener('selectionchange',check);
       addEventListener('transitionend',check,true);
+      for (const event of ['input','change','scroll','animationend','focusout']) addEventListener(event,check,true);
       fallback = setInterval(check,250);
       deadline = setTimeout(()=>finish(false),""" + str(int(timeout_ms)) + """);
       check();
@@ -53,7 +56,8 @@ async def wait_dom(driver, predicate, timeout=15):
                 ) is True:
                     return True
         except (CDPJSError, TimeoutError):
-            pass
-        if end > time.monotonic():
-            await asyncio.sleep(min(.08, max(0, end-time.monotonic())))
+            # Back off only for transient transport/context errors, never
+            # after an ordinary observer timeout.
+            if end > time.monotonic():
+                await asyncio.sleep(min(.08, max(0, end-time.monotonic())))
     return False

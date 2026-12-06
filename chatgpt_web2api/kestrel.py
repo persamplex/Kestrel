@@ -8,7 +8,7 @@ import time
 import uuid
 from . import __version__
 from collections import Counter, deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from aiohttp import web
 
 logger = logging.getLogger(__name__)
@@ -30,6 +30,46 @@ def count_cdp(method=None):
         trace["cdp_calls"] += 1
         if method:
             trace["methods"][method] += 1
+
+
+def record_cdp_timing(method, stats, outcome):
+    trace = active_trace.get()
+    if trace is None or trace.get("closed"):
+        return
+    timings = trace.setdefault("cdp_timings", {})
+    if method not in timings and len(timings) >= 64:
+        method = "other"
+    row = timings.setdefault(method, {"attempts": 0, "ok": 0, "errors": 0,
+        "ws_send_ms": 0.0, "response_wait_ms": 0.0, "caller_resume_ms": 0.0,
+        "response_count": 0, "total_ms": 0.0, "max_total_ms": 0.0})
+    end = time.monotonic_ns()
+    start = stats["start"]
+    total = max(0, end - start) / 1e6
+    row["attempts"] += 1
+    row["ok" if outcome == "ok" else "errors"] += 1
+    row["total_ms"] += total
+    row["max_total_ms"] = max(row["max_total_ms"], total)
+    sent = stats.get("sent")
+    resolved = stats.get("resolved")
+    if sent is not None:
+        row["ws_send_ms"] += max(0, sent - start) / 1e6
+    if sent is not None and resolved is not None:
+        row["response_count"] += 1
+        row["response_wait_ms"] += max(0, resolved - sent) / 1e6
+        row["caller_resume_ms"] += max(0, end - max(resolved, sent)) / 1e6
+
+
+@contextmanager
+def measure_phase(name):
+    """Accumulate elapsed times for fixed internal phase names, including failures."""
+    trace = active_trace.get()
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        if trace is not None and not trace.get("closed"):
+            phases = trace.setdefault("phase_ms", {})
+            phases[name] = phases.get(name, 0.0) + (time.monotonic() - started) * 1000
 
 
 class QueueDeadline(Exception):
@@ -111,6 +151,7 @@ class Runtime:
                 "request_to_send_ms":("received","submitted"),
                 "pool_acquire_ms":("pool_acquire_start","pool_acquire_end"),
                 "foreground_wait_ms":("foreground_wait_start","foreground_wait_end"),
+                "foreground_hold_ms":("foreground_wait_end","foreground_released"),
                 "foreground_activation_ms":("foreground_wait_end","foreground_ready"),
                 "foreground_probe_ms":("foreground_probe_start","foreground_probe_end"),
                 "foreground_switch_ms":("foreground_switch_start","foreground_switch_end"),
@@ -135,7 +176,13 @@ class Runtime:
                 "finalization_ms":("last_content","finished"),
             }
             sample = {k:round((stamps[b]-stamps[a])*1000,3) for k,(a,b) in pairs.items() if a in stamps and b in stamps}
+            sample.update({name: round(ms, 3) for name, ms in trace.get("phase_ms", {}).items()})
             sample.update(cdp_calls=trace["cdp_calls"], status=status, cdp_methods=dict(trace["methods"]))
+            sample["cdp_timings"] = {
+                method: {key: round(value, 3) if isinstance(value, float) else value
+                         for key, value in row.items()}
+                for method, row in trace.get("cdp_timings", {}).items()
+            }
             self.samples.append(sample)
             self.status[status] += 1
             self.inflight -= 1
@@ -156,8 +203,29 @@ class Runtime:
             values = sorted(s[k] for s in successful if k in s)
             if values:
                 summary[k] = {"n":len(values),"p50":values[math.ceil(.5*len(values))-1],"p95":values[math.ceil(.95*len(values))-1]}
+        for key in ("foreground_hold_ms", "model_effort_ms", "model_family_menu_ms",
+                    "model_selection_read_ms", "model_menu_close_ms", "model_control_wait_ms",
+                    "privacy_validation_ms"):
+            values = sorted(s[key] for s in successful if key in s)
+            if values:
+                summary[key] = {"n":len(values),"p50":values[math.ceil(.5*len(values))-1],
+                                "p95":values[math.ceil(.95*len(values))-1]}
         methods = Counter()
         for sample in successful:
             methods.update(sample.get("cdp_methods", {}))
+        method_timings = {}
+        for sample in self.samples:
+            for method, row in sample.get("cdp_timings", {}).items():
+                agg = method_timings.setdefault(method, {})
+                for key, value in row.items():
+                    if key == "max_total_ms":
+                        agg[key] = max(agg.get(key, 0), value)
+                    else:
+                        agg[key] = agg.get(key, 0) + value
+        for row in method_timings.values():
+            for key, value in tuple(row.items()):
+                if isinstance(value, float):
+                    row[key] = round(value, 3)
+            row["mean_total_ms"] = round(row["total_ms"] / row["attempts"], 3)
         dispatcher = self.dispatcher_status() if self.dispatcher_status else None
-        return web.json_response({"version":"kestrel-"+__version__,"cdp_methods_window":dict(methods),"inflight":self.inflight,"limit":self.limit,"browser_workers_per_process":self.browser_workers,"execution_mode":self.execution_mode,**({"dispatcher":dispatcher} if dispatcher else {}),"queue_timeout_seconds":self.queue_seconds,"rejected":self.rejected,"statuses":dict(self.status),"window":len(self.samples),"success_latency":summary})
+        return web.json_response({"version":"kestrel-"+__version__,"cdp_methods_window":dict(methods),"cdp_method_timings_window":method_timings,"inflight":self.inflight,"limit":self.limit,"browser_workers_per_process":self.browser_workers,"execution_mode":self.execution_mode,**({"dispatcher":dispatcher} if dispatcher else {}),"queue_timeout_seconds":self.queue_seconds,"rejected":self.rejected,"statuses":dict(self.status),"window":len(self.samples),"success_latency":summary})

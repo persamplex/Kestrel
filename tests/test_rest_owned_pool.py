@@ -51,6 +51,10 @@ class FixtureDriver:
         raise AssertionError(method)
 
     async def _js_strict(self, script, **kwargs):
+        if script.startswith("(()=>{const flags="):
+            return {**self._ready, "focused": self.lab.focused == self.target_id}
+        if script.startswith("(()=>{const flags="):
+            return {**self._ready, "focused": self.lab.focused == self.target_id}
         if ForegroundGate.FOCUSED in script:
             return self.lab.focused == self.target_id
         if script == "location.href":
@@ -118,7 +122,7 @@ class OwnedPoolTests(unittest.IsolatedAsyncioTestCase):
             return d
 
         patches = [
-            patch.dict("os.environ", {"KESTREL_ASYNC_DRIVER_QUEUE":"pool","W2A_WARM_SHADOW":"0"}),
+            patch.dict("os.environ", {"KESTREL_ASYNC_DRIVER_QUEUE":"pool","W2A_WARM_SHADOW":"0","KESTREL_UI_EXECUTION_MODE":"foreground"}),
             patch("chatgpt_web2api.rest_owned_pool.CDPDriver", side_effect=factory),
             patch("chatgpt_web2api.rest_owned_pool.cpu_budget", return_value=1.5),
             patch("chatgpt_web2api.rest_owned_pool.memory_budget", return_value=1280*1024*1024),

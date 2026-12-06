@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import time
 from contextlib import asynccontextmanager
 
@@ -66,9 +67,13 @@ class AccountGuard:
             "notice:[...document.querySelectorAll('[role=alert],[role=dialog]')].filter(e=>e.getClientRects().length).map(e=>e.innerText).join(' ').slice(0,2000)}})()"
         )
 
-    async def observe_browser(self, driver):
+    async def observe_browser(self, driver, *, require_focus=False):
         self.check()
-        flags = await driver._js_strict(self.readiness_expression(), timeout=4)
+        expression = self.readiness_expression()
+        if require_focus:
+            expression = ("(()=>{const flags=" + expression +
+                          ";return {...flags,focused:(" + ForegroundGate.FOCUSED + ")}})()")
+        flags = await driver._js_strict(expression, timeout=4 if not require_focus else 3)
         if not isinstance(flags, dict):
             return False
         if flags.get("challenge") is True or flags.get("login") is True:
@@ -80,7 +85,10 @@ class AccountGuard:
             self.note_rate_limit(exc.retry_after)
             raise exc
         self.check()
-        return all(flags.get(k) is True for k in ("origin", "signed_in", "composer")) and flags.get("challenge") is False and flags.get("login") is False
+        ready = all(flags.get(k) is True for k in ("origin", "signed_in", "composer")) and flags.get("challenge") is False and flags.get("login") is False
+        if ready and require_focus and flags.get("focused") is not True:
+            raise ForegroundUnavailable("Owned tab lost foreground focus before Send")
+        return ready
 
     async def prepare_browser(self, driver, timeout=50, poll=.35):
         # Do not navigate while the ordinary home shell is hydrating.
@@ -97,8 +105,8 @@ class AccountGuard:
             await asyncio.sleep(min(poll, max(0, deadline - time.monotonic())))
         raise ModeUnavailable("Model picker and editable composer did not become ready")
 
-    async def verify_browser(self, driver):
-        if not await self.observe_browser(driver):
+    async def verify_browser(self, driver, *, require_focus=False):
+        if not await self.observe_browser(driver, require_focus=require_focus):
             raise ModeUnavailable("Model picker and editable composer are not ready")
 
 
@@ -111,18 +119,20 @@ class ForegroundLease:
     async def verify(self):
         if self.released or not self.driver.has_owned_target or self.driver.target_id != self.target:
             raise ForegroundUnavailable("Owned foreground target changed before Send")
-        await self.gate.guard.verify_browser(self.driver)
-        if await self.driver._js_strict(self.gate.FOCUSED, timeout=3) is not True:
-            raise ForegroundUnavailable("Owned tab lost foreground focus before Send")
+        await self.gate.guard.verify_browser(self.driver, require_focus=True)
+        if self.released or not self.driver.has_owned_target or self.driver.target_id != self.target:
+            raise ForegroundUnavailable("Owned foreground target changed before Send")
 
     def release(self):
         if self.released:
             return
         self.released = True
+        mark("foreground_released")
         self.gate.lock.release()
 
 
 class ForegroundGate:
+    mode = "foreground"
     # Browser input focus is shared even though page targets are independent.
     # Do not fake visibility/focus or alter browser security settings.
     FOCUSED = "document.visibilityState==='visible'&&document.hasFocus()"
@@ -187,17 +197,134 @@ class ForegroundGate:
             lease.release()
 
 
+class BackgroundLease:
+    """One owned page/CDP session. Never borrow or replay another target."""
+    def __init__(self, gate, driver):
+        self.gate, self.driver = gate, driver
+        self.target, self.socket = driver.target_id, driver._ws
+        self.released = False
+
+    def assert_identity(self):
+        if (self.released or not self.driver.has_owned_target
+                or self.driver.target_id != self.target
+                or self.driver._ws is not self.socket
+                or self.gate.active.get(self.target) is not self
+                or not self.gate.owns(self.driver)):
+            raise ForegroundUnavailable("Owned background target or CDP session changed; stopped before Send")
+
+    async def verify(self):
+        self.assert_identity()
+        # This checks authentication, rate limit, challenge, origin, editor
+        # and the page-reported focus state. Under explicit CDP focus emulation
+        # the latter is NOT evidence of physical foreground ownership.
+        await self.gate.guard.verify_browser(self.driver, require_focus=True)
+        self.assert_identity()
+
+    def release(self):
+        if self.released:
+            return
+        self.released = True
+        if self.gate.active.get(self.target) is self:
+            del self.gate.active[self.target]
+        mark("foreground_released")
+
+
+class BackgroundGate:
+    """Explicit, target-scoped browser focus emulation for owned REST workers.
+
+    The caller still holds its own MutationLock. Never emulate on the
+    adopted sign-in page, alter JS APIs or fall back to a foreground click.
+    A transport change or an uncertain activation fails closed.
+    """
+    mode = "background"
+    def __init__(self, guard, owns):
+        self.guard, self.owns = guard, owns
+        self.active = {}
+        self.activations = 0  # physical foreground activations
+        self.focus_reuses = 0
+        self.failures = 0
+        self.background_activations = 0
+        self.peak_background_leases = 0
+
+    @asynccontextmanager
+    async def scope(self, driver):
+        from .dom_wait import wait_dom
+        mark("foreground_wait_start")
+        self.guard.check()
+        target = driver.target_id
+        if not target or not driver.has_owned_target or not self.owns(driver):
+            self.failures += 1
+            raise ForegroundUnavailable("Owned background target required")
+        if target in self.active:
+            self.failures += 1
+            raise ForegroundUnavailable("Background target already leased")
+        lease = BackgroundLease(self, driver)
+        self.active[target] = lease
+        self.peak_background_leases = max(self.peak_background_leases, len(self.active))
+        mark("foreground_wait_end")
+        try:
+            try:
+                # The command is scoped to the page websocket. Ask that very
+                # session for its identity rather than trusting a cached URL.
+                mark("foreground_probe_start")
+                info = await driver._cdp("Target.getTargetInfo", {}, timeout=3, _retry=False)
+                observed = info.get("result", {}).get("targetInfo", {})
+                if "error" in info or observed.get("targetId") != target or observed.get("type") != "page":
+                    raise ForegroundUnavailable("Background target identity not verified")
+                lease.assert_identity()
+                mark("foreground_probe_end")
+                mark("foreground_focus_start")
+                reply = await driver._cdp("Emulation.setFocusEmulationEnabled",
+                                          {"enabled": True}, timeout=3, _retry=False)
+                if "error" in reply or "result" not in reply:
+                    raise ForegroundUnavailable("Browser rejected target focus emulation")
+                lease.assert_identity()
+                if not await wait_dom(driver, "()=>"+ForegroundGate.FOCUSED, timeout=3):
+                    raise ForegroundUnavailable("Emulated page focus did not verify")
+                mark("foreground_focus_end")
+                mark("foreground_verify_start")
+                await lease.verify()
+                mark("foreground_verify_end")
+                self.background_activations += 1
+                driver._foreground_lease = lease
+                mark("foreground_ready")
+            except Exception:
+                self.failures += 1
+                raise
+            yield lease
+        finally:
+            if getattr(driver, "_foreground_lease", None) is lease:
+                driver._foreground_lease = None
+            lease.release()
+            # Emulation remains confined to this owned session while its
+            # generation is being observed. Chrome resets it on session
+            # disconnect; the next request must independently verify it.
+
+
+
+
 class OwnedDriverBrowser:
     """Own only the newly created tabs; the adopted sign-in tab is never leased."""
     def __init__(self, outer, guard):
         self.outer = outer
         self.guard = guard
-        self.foreground = ForegroundGate(guard)
         self.tabs = {}
+        mode = os.getenv("KESTREL_UI_EXECUTION_MODE", "foreground")
+        if mode not in {"foreground", "background"}:
+            raise ValueError("Invalid KESTREL_UI_EXECUTION_MODE")
+        self.foreground = (BackgroundGate(guard, self.owns_worker_target)
+                           if mode == "background" else ForegroundGate(guard))
         self.config = dataclasses.replace(
             outer._config,
             chatgpt=dataclasses.replace(outer._config.chatgpt, tab_mode="owned", parallel_tabs=True),
         )
+
+    def owns_worker_target(self, driver):
+        target = driver.target_id
+        return bool(target and driver.has_owned_target
+                    and target != self.outer._driver.target_id
+                    and sum(d is driver and d.target_id == target for d, _ in self.tabs.values()) == 1
+                    and sum(d.target_id == target for d, _ in self.tabs.values()) == 1)
 
     async def create(self, slot):
         from .api_server import APIServer
@@ -339,6 +466,10 @@ class RestOwnedPool:
             "prepared_conversations": self.prepared_conversations,
             "prepare_reuses": self.prepare_reuses,
             "prepare_errors": self.prepare_errors,
+            "ui_execution_mode": self.browser.foreground.mode,
+            "background_activations": getattr(self.browser.foreground, "background_activations", 0),
+            "peak_background_leases": getattr(self.browser.foreground, "peak_background_leases", 0),
+            "active_background_leases": len(getattr(self.browser.foreground, "active", {})),
             "foreground_activations": self.browser.foreground.activations,
             "foreground_focus_reuses": self.browser.foreground.focus_reuses,
             "foreground_failures": self.browser.foreground.failures,
@@ -346,6 +477,8 @@ class RestOwnedPool:
             "affinity_reuses": self.affinity_reuses,
             "affinity_failures": self.affinity_failures,
             "pool_hits": self.pool.hits,
+            "pool_warm_hits": self.pool.warm_hits,
+            "pool_lifecycle": self.pool.diagnostics(),
             "pool_created": self.pool.created,
             "pool_evictions": self.pool.evictions,
             "warm_spares_target": self.pool.warm_spares,
@@ -358,8 +491,8 @@ class RestOwnedPool:
             "sizing": self.sizing,
         }
 
-    def health(self):
-        ready = (
+    def is_ready(self):
+        return (
             not self.pool.closed and not self.engine.closed and not self.guard.auth_blocked
             and not self.guard.remaining() and self.outer._breakers.first_open() is None
             and any(
@@ -368,7 +501,8 @@ class RestOwnedPool:
                 if s in self.browser.tabs and s not in self.pool.retiring
             )
         )
-        return {"ready": ready, **self.status()}
+    def health(self):
+        return {"ready": self.is_ready(), **self.status()}
 
     @staticmethod
     def session_key(body):
@@ -433,6 +567,8 @@ class RestOwnedPool:
             key = self.session_key({"conversation_id": cid})
         except (ValueError, TypeError):
             return self.error(400, "invalid_request", "Expected a conversation UUID only")
+        if not self.is_ready():
+            return self.error(503, "pool_not_ready", "Browser pool not ready; no message submitted")
         started = time.monotonic()
 
         async def run(job):
@@ -502,6 +638,8 @@ class RestOwnedPool:
             key = self.session_key(body)
         except (ValueError, TypeError):
             return self.error(400, "invalid_request", "Invalid request JSON or conversation identifier")
+        if not self.is_ready():
+            return self.error(503, "pool_not_ready", "Browser pool not ready; message not submitted")
         self.outer._request_count += 1
         mark("queue_enter")
 

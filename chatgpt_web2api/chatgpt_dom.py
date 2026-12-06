@@ -307,29 +307,30 @@ class ChatGPTDom:
         raise SendReadinessError("Clipboard paste could not be verified; stopped before sending")
 
     async def _select_and_insert(self, text: str, focused_target: str) -> None:
+        from .cdp_driver import SendReadinessError
+        from .dom_wait import wait_dom
         d = self._driver
-        select_all_mods = await d._detect_select_all_modifier()
-        await d._cdp(
-            "Input.dispatchKeyEvent",
-            {
-                "type": "rawKeyDown",
-                "key": "a",
-                "code": "KeyA",
-                "windowsVirtualKeyCode": 65,
-                "modifiers": select_all_mods,
-            },
+        selector = COMPOSER_SELECTOR if focused_target == "composer" else COMPOSER_FALLBACK_SELECTOR
+        editor = visible_editor(json.dumps(selector))
+        selected = (
+            "()=>{const e="+editor+";if(!e||e!==document.activeElement)return false;"
+            "if(e.tagName==='TEXTAREA')return e.selectionStart===0&&e.selectionEnd===e.value.length;"
+            "const s=getSelection();if(!s||s.rangeCount!==1||!e.contains(s.anchorNode)||!e.contains(s.focusNode))return false;"
+            "const r=document.createRange();r.selectNodeContents(e);return s.getRangeAt(0).toString()===r.toString();}"
         )
-        await d._cdp(
-            "Input.dispatchKeyEvent",
-            {
-                "type": "keyUp",
-                "key": "a",
-                "code": "KeyA",
-                "windowsVirtualKeyCode": 65,
-                "modifiers": select_all_mods,
-            },
-        )
-        await asyncio.sleep(0.1)
+        if await d._js_strict("("+selected+")()",timeout=3) is not True:
+            select_all_mods = await d._detect_select_all_modifier()
+            for event in ("rawKeyDown","keyUp"):
+                result=await d._cdp("Input.dispatchKeyEvent",{
+                    "type":event,"key":"a","code":"KeyA","windowsVirtualKeyCode":65,
+                    "modifiers":select_all_mods,
+                },_retry=False)
+                if "error" in result:
+                    raise SendReadinessError("Composer selection rejected")
+            if not await wait_dom(d,selected,timeout=1.25):
+                raise SendReadinessError("Full composer selection could not be verified")
+        if await d._js_strict("("+selected+")()",timeout=3) is not True:
+            raise SendReadinessError("Composer selection changed before insertion")
         await self._insert_message(text, focused_target)
 
     async def _insert_message(self, text: str, focused_target: str) -> None:
@@ -580,7 +581,9 @@ class ChatGPTDom:
                 logger.info("V9 DOM function activated in %.3fs",time.monotonic()-started)
                 mark("send_dispatch_end")
                 return
-            logger.info("V9 DOM function unsupported; using existing UI path")
+            # An explicitly selected activation mode never falls through to a
+            # second input path. Unsupported and uncertain outcomes stop here.
+            raise SendReadinessError("DOM activation not supported for current editor or Send control")
         if os.getenv("W2A_STANDARD_SUBMIT","0") == "1":
             from .standard_submit import submit_if_supported
             started=time.monotonic()

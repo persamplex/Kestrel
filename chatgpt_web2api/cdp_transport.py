@@ -156,19 +156,25 @@ class CDPTransport:
         back into the driver for the one-shot reconnect-and-retry.
         """
         d = self._driver
-        from .kestrel import count_cdp
+        from .kestrel import active_trace, count_cdp, record_cdp_timing
         count_cdp(method)
         d._msg_id += 1
         mid = d._msg_id
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         d._pending[mid] = fut
         timed=method=="Runtime.evaluate" and isinstance(params,dict) and str(params.get("expression","")).startswith("/*w2a-v10-timing*/")
-        stats={"start":time.monotonic_ns()} if timed else None
-        if timed:self._timed[mid]=stats
+        trace = active_trace.get()
+        measured = trace is not None and not trace.get("closed")
+        stats = {"start": time.monotonic_ns()} if timed or measured else None
+        if stats is not None:
+            self._timed[mid] = stats
+        outcome = "error"
         try:
-            await d._ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
-            if timed:stats["sent"]=time.monotonic_ns()
+            await d._ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}, separators=(",", ":")))
+            if stats is not None:stats["sent"]=time.monotonic_ns()
         except BaseException as e:
+            if measured:
+                record_cdp_timing(method, stats, "error")
             self._timed.pop(mid,None)
             d._pending.pop(mid, None)
             if not isinstance(e,Exception):raise
@@ -179,6 +185,7 @@ class CDPTransport:
             raise
         try:
             result=await asyncio.wait_for(fut, timeout)
+            outcome = "error" if "error" in result else "ok"
             if timed and "resolved" in stats:
                 end=time.monotonic_ns()
                 logger.info("V10 CDP timing %s",json.dumps({
@@ -189,6 +196,8 @@ class CDPTransport:
         except TimeoutError:
             raise TimeoutError(f"CDP timeout: {method}") from None
         finally:
+            if measured:
+                record_cdp_timing(method, stats, outcome)
             self._timed.pop(mid,None)
             d._pending.pop(mid, None)
             if not fut.done():

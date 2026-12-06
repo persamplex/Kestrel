@@ -10,7 +10,10 @@ from .selectors import visible_editor
 def expression(locator_data):
     editor=visible_editor("__D.editor")
     return """(__D=>{const editor="""+editor+""";
-      if(location.origin!=='https://chatgpt.com'||!editor)return 'unsupported';
+      if(location.origin!=='https://chatgpt.com'||!editor||
+         document.visibilityState!=='visible'||!document.hasFocus()||
+         !editor.isConnected||editor.closest('[inert]')||
+         !(editor.isContentEditable||editor.tagName==='TEXTAREA'))return 'unsupported';
       const form=editor.closest('form');
       if(!form||document.querySelector('[data-testid=stop-button]'))return 'unsupported';
       if(!(editor.value||editor.textContent||'').trim())return 'unsupported';
@@ -18,7 +21,7 @@ def expression(locator_data):
       const groups=[document.querySelectorAll(__D.testId),form.querySelectorAll(__D.label),form.querySelectorAll(__D.submit)];
       for(const group of groups){
         for(const b of group){
-          if(!(b instanceof HTMLButtonElement)||(!form.contains(b)&&b.form!==form))continue;
+          if(!(b instanceof HTMLButtonElement)||!b.isConnected||(!form.contains(b)&&b.form!==form))continue;
           if(b.matches(':disabled,[aria-disabled=true],[data-testid=stop-button]')||b.closest('[inert]'))continue;
           const r=b.getBoundingClientRect();
           if(!r.width||!r.height||!b.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)))continue;

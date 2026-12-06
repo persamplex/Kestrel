@@ -1024,23 +1024,11 @@ class CDPDriver:
 
         Returns True if ready within the deadline, False on timeout.
         """
-        deadline = time.monotonic() + _CONNECT_READY_TIMEOUT
-        while time.monotonic() < deadline:
-            try:
-                raw = await self._js(
-                    "(function(){"
-                    "  return JSON.stringify({"
-                    "    href: location.href,"
-                    "    ready: document.readyState"
-                    "  });"
-                    "})()"
-                )
-                state = json.loads(raw) if raw else {}
-                if "chatgpt.com" in (state.get("href") or "") and state.get("ready") != "loading":
-                    return True
-            except (ValueError, TypeError):
-                pass
-            await asyncio.sleep(0.5)
+        from .dom_wait import wait_dom
+        if await wait_dom(self,
+                "()=>location.origin==='https://chatgpt.com'&&document.readyState!=='loading'",
+                timeout=_CONNECT_READY_TIMEOUT):
+            return True
         logger.warning(
             "Owned tab did not report chatgpt.com ready within %ds — "
             "proceeding (token refresh will retry)",
@@ -1239,43 +1227,7 @@ class CDPDriver:
             # composer after 20s; ``?model=auto`` → composer present.
             url = "https://chatgpt.com/?model=auto"
         if gizmo_id and not temporary:
-            logger.info("Navigate: %s", url)
-            await self._cdp("Page.navigate", {"url": url})
-            await asyncio.sleep(2)
-
-            # Wait for the composer. The new composer is a contenteditable
-            # ProseMirror div (#prompt-textarea is now a hidden fallback);
-            # COMPOSER_SELECTOR matches the real textbox, with the legacy
-            # textarea as a last resort for older deployments.
-            for _ in range(30):
-                result = await self._js(
-                    "(function() {"
-                    "  return JSON.stringify({"
-                    f"    ready: !!{visible_editor(json.dumps(COMPOSER_SELECTOR))} || !!{visible_editor(json.dumps(COMPOSER_FALLBACK_SELECTOR))},"
-                    "    url: location.href"
-                    "  });"
-                    "})()"
-                )
-                try:
-                    state = json.loads(result)
-                    if state.get("ready"):
-                        actual_url = state.get("url", "")
-                        # #14: verify we actually landed on chatgpt.com, not an
-                        # error/recovery page that happens to have a textarea.
-                        if "chatgpt.com" not in actual_url:
-                            raise RuntimeError(f"Navigation landed on unexpected URL: {actual_url}")
-                        logger.info("Page ready: %s", actual_url)
-                        break
-                except (json.JSONDecodeError, TypeError):
-                    pass
-                await asyncio.sleep(0.5)
-
-            else:
-                raise RuntimeError("Timed out waiting for the chat composer")
-            if temporary and not await self.on_temporary_page():
-                raise RuntimeError("Temporary chat URL could not be confirmed")
-            # Settle time for sentinel init
-            await asyncio.sleep(2)
+            await self._navigate_scoped_page(url)
             self._current_conv_id = None
             return
         from .dom_wait import wait_dom
@@ -1604,69 +1556,25 @@ class CDPDriver:
         raise SendReadinessError("send_baseline: exhausted retries unexpectedly")
 
     async def _verify_send_acknowledged(self) -> bool | None:
-        """P0 send acknowledgment (ChatGPT review, conv 6a52f0f3).
-
-        After click_send dispatches synthetic mouse events, verify the message
-        was actually accepted by React — not just that the JS event loop ran.
-
-        Composite condition: user-message count increased AND composer cleared.
-        Uses the pre-send user count baseline (self._pre_send_user_count) to
-        detect the delta, not just "userCount > 0" (which is always true on
-        existing conversations).
-
-        Tri-state return:
-          - True: acknowledged (count increased AND composer cleared)
-          - False: conclusively NOT acknowledged (valid probes showed no delta)
-          - None: probe inconclusive (CDP errors, no valid probe obtained,
-            missing composer, or no pre-send baseline) — non-blocking
-
-        Polls briefly (3s at 0.5s intervals). Never raises.
-        """
-        import time as _time
-        from .chatgpt_dom import COMPOSER_SELECTOR, COMPOSER_FALLBACK_SELECTOR
-
-        pre_send_count = getattr(self, "_pre_send_user_count", None)
-        if pre_send_count is None:
-            # No baseline — can't verify a delta. Non-blocking.
+        """Observe a new user turn and cleared editor within the 3s budget."""
+        from .dom_wait import wait_dom
+        baseline=getattr(self,"_pre_send_user_count",None)
+        if type(baseline) is not int or baseline<0:
             return None
-
-        deadline = _time.monotonic() + 3.0
-        valid_probe_seen = False
-        while _time.monotonic() < deadline:
-            try:
-                result = await self._js_strict(
-                    "(function() {"
-                    "  var userMsgs = document.querySelectorAll("
-                    "    '[data-message-author-role=\"user\"]').length;"
-                    f"  var composer = document.querySelector('{COMPOSER_SELECTOR}')"
-                    f"       || document.querySelector('{COMPOSER_FALLBACK_SELECTOR}');"
-                    "  var composerPresent = !!composer;"
-                    "  var composerEmpty = composer ? !(composer.innerText || composer.value || '').trim() : false;"
-                    "  return JSON.stringify({userCount: userMsgs, composerPresent: composerPresent, composerEmpty: composerEmpty});"
-                    "})()"
-                )
-                if not result or not result.strip().startswith("{"):
-                    return None  # inconclusive — not a JSON object
-                state = json.loads(result)
-                if not isinstance(state, dict) or "userCount" not in state:
-                    return None  # inconclusive — unexpected shape
-                # Missing composer (composerPresent=False) is inconclusive —
-                # could be navigation, selector drift, wrong page. Don't count
-                # it as a valid probe; continue polling. (ChatGPT review C.)
-                if not state.get("composerPresent"):
-                    continue  # wait for next poll — might be transient
-                # Only count as a valid probe when the composer is present
-                # and we can actually evaluate the acknowledgment condition.
-                valid_probe_seen = True
-                current_count = state.get("userCount", 0)
-                if current_count > pre_send_count and state.get("composerEmpty"):
-                    return True
-            except Exception:
-                pass
-            await asyncio.sleep(0.5)
-        # If we got valid probes but none showed acknowledgment, return False.
-        # If no valid probe was ever obtained (all CDP errors), return None.
-        return False if valid_probe_seen else None
+        editor=visible_editor(json.dumps(COMPOSER_SELECTOR+", "+COMPOSER_FALLBACK_SELECTOR))
+        state=("(()=>{const e="+editor+";"
+               "if(location.origin!=='https://chatgpt.com'||!e)return null;"
+               "return {count:document.querySelectorAll('[data-message-author-role=user]').length,"
+               "empty:!(e.value||e.innerText||e.textContent||'').trim()};})()")
+        predicate=("()=>{const s="+state+";return !!s&&s.count>"+
+                   str(baseline)+"&&s.empty===true;}")
+        try:
+            if await wait_dom(self,predicate,timeout=3):
+                return True
+        except Exception:
+            return None
+        # The independent anchored-turn probe can still confirm the click.
+        return False
 
     async def _capture_pre_send_fallback_anchor(self, text: str):
         """A2: build the pre-send fallback TurnAnchor (NO captured UUID yet).
@@ -1830,40 +1738,22 @@ class CDPDriver:
             if capture_scope is not None:
                 captured_uuid = await self._identity_listener.wait_for_captured_uuid(timeout=5.0)
 
-            # P0 send acknowledgment (ChatGPT review, conv 6a52f0f3):
-            # A dispatched click does not confirm that React accepted the
-            # submission. Under load, the
-            # click can fire without producing a user message. Before entering
-            # completion detection, verify at least one acknowledgment signal:
-            #   1. UUID was captured, OR
-            #   2. user-message count increased AND composer cleared
-            # If none → raise before entering completion detection (which would
-            # waste time polling for a response that will never come).
-            #
-            # Graceful: if the acknowledgment probe fails (JS error, mock
-            # environment, unusual DOM), DON'T block the send. The check is a
-            # safety net for the overloaded-page case, not a hard gate that
-            # could prevent sends in edge cases we haven't seen.
+            # A dispatched click is not an acknowledgment. A matching POST
+            # identity, observed DOM transition, or independently anchored
+            # new turn must confirm the send; unknown outcomes never replay.
             acknowledged = None
             if not captured_uuid:
                 try:
                     acknowledged = await self._verify_send_acknowledged()
-                    if acknowledged is False:
+                    if acknowledged is not True:
                         from .turn_dom import probe
-                        latest = json.loads(await self._js_strict(probe(dom_baseline, text, None)))
-                        acknowledged = bool(latest.get("key"))
-                    if acknowledged is False:  # explicitly False, not None
-                        raise SendReadinessError(
-                            "Send not acknowledged: no matching request UUID or confirmed "
-                            "new user turn after the click."
-                        )
-                except SendReadinessError:
-                    raise
+                        latest=json.loads(await self._js_strict(probe(dom_baseline,text,None),timeout=3))
+                        acknowledged=bool(latest.get("key")) and not latest.get("error")
                 except Exception as ack_err:
-                    # Probe failed (JS error, mock, unusual DOM). Don't block
-                    # the send — let completion detection proceed. Log so the
-                    # failure is traceable.
-                    logger.debug("Send acknowledgment probe failed (non-blocking): %s", ack_err)
+                    logger.debug("Send acknowledgment probe failed: %s",type(ack_err).__name__)
+                    acknowledged=False
+                if acknowledged is not True:
+                    raise SendReadinessError("Send outcome unconfirmed; stopped without resubmitting.")
 
             if captured_uuid or acknowledged is True:
                 if self._breakers:
@@ -2152,30 +2042,36 @@ class CDPDriver:
 
     # ── Custom GPT Navigation ─────────────────────────────────
 
+    async def _navigate_scoped_page(self, url: str) -> None:
+        """Wait for an editable composer on the requested route, not a timer."""
+        from .dom_wait import wait_dom
+        from urllib.parse import urlsplit
+        target=urlsplit(url)
+        if target.scheme!="https" or target.netloc!="chatgpt.com":
+            raise ValueError("Invalid scoped navigation origin")
+        expected=json.dumps(target.path.rstrip("/"))
+        editor=visible_editor(json.dumps(COMPOSER_SELECTOR+", "+COMPOSER_FALLBACK_SELECTOR))
+        route=("location.origin==='https://chatgpt.com'&&"
+               "location.pathname.replace(/\\/$/,'')==="+expected)
+        ready=("()=>{const e="+editor+";return "+route+
+               "&&!!e&&(e.isContentEditable||e.tagName==='TEXTAREA')"
+               "&&!e.matches(':disabled,[aria-disabled=true],[readonly]')"
+               "&&!document.querySelector('[data-testid=stop-button],#challenge-form,#cf-challenge-running')"
+               "&&!(e.value||e.textContent||'').trim()"
+               "&&!document.querySelector('[data-message-author-role=user],[data-message-author-role=assistant]');}")
+        if await self._js_strict("("+ready+")()",timeout=3) is True:
+            return
+        old=await self._js_strict("performance.timeOrigin",timeout=3)
+        nav=await self._cdp("Page.navigate",{"url":url},_retry=False)
+        if "error" in nav or nav.get("result",{}).get("errorText"):
+            raise RuntimeError("Browser navigation failed")
+        predicate="()=>performance.timeOrigin!=="+json.dumps(old)+"&&("+ready+")()"
+        if not await wait_dom(self,predicate,timeout=20):
+            raise RuntimeError("Scoped page composer did not verify")
+
     async def navigate_gpt(self, gizmo_id: str) -> None:
-        """Navigate to a Custom GPT for interaction."""
-        url = f"https://chatgpt.com/g/{gizmo_id}"
-        logger.info("Navigate to GPT: %s", url)
-        await self._cdp("Page.navigate", {"url": url})
-        await asyncio.sleep(3)
-        for _ in range(30):
-            result = await self._js(
-                "(function() {"
-                "  return JSON.stringify({"
-                f"    ready: !!{visible_editor(json.dumps(COMPOSER_SELECTOR))} || !!{visible_editor(json.dumps(COMPOSER_FALLBACK_SELECTOR))},"
-                "    url: location.href"
-                "  });"
-                "})()",
-            )
-            try:
-                state = json.loads(result)
-                if state.get("ready"):
-                    logger.info("GPT page ready: %s", state.get("url"))
-                    break
-            except (json.JSONDecodeError, TypeError):
-                pass
-            await asyncio.sleep(0.5)
-        await asyncio.sleep(2)
+        """Navigate to a Custom GPT, verifying origin, route and composer."""
+        await self._navigate_scoped_page(f"https://chatgpt.com/g/{gizmo_id}")
         self._current_conv_id = None
 
     @diagnose("list_gpts")
