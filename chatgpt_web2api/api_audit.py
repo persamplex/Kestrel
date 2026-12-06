@@ -47,6 +47,13 @@ def request_shape(body):
                          if isinstance(m,dict) else {"type":kind(m)}
                          for m in islice(messages,16)]
         if len(messages)>16:out["messages_truncated"]=True
+        counts=Counter()
+        for m in messages:
+            if isinstance(m,dict):
+                for k in m:
+                    name=safe_name(k)
+                    if name in counts or len(counts)<48:counts[name]+=1
+        out["message_field_counts"]=dict(counts)
     tools=body.get("tools")
     if isinstance(tools,list):
         out["tool_count"]=len(tools)

@@ -890,6 +890,10 @@ class APIServer:
         hints=ignored(body)
         headers={"X-Kestrel-JSON-Bridge":"1"}
         if hints:headers["X-Kestrel-Ignored-Parameters"]=",".join(hints)
+        trace=active_trace.get()
+        omitted=trace.get("bridge_ignored_message_fields",[]) if trace else []
+        if omitted:headers["X-Kestrel-Ignored-Message-Fields"]=",".join(omitted)
+        include_usage=(body.get("stream_options") or {}).get("include_usage") is True
         if body.get("stream",False):
             await self._check_circuit_or_recover()
             response=web.StreamResponse(headers={**headers,"Cache-Control":"no-cache","X-Accel-Buffering":"no"})
@@ -897,7 +901,8 @@ class APIServer:
             await response.prepare(request)
         def chunk(delta,finish=None,**extra):
             return {"id":cid,"object":"chat.completion.chunk","created":created,"model":model,
-                    "choices":[{"index":0,"delta":delta,"finish_reason":finish}],**extra}
+                    "choices":[{"index":0,"delta":delta,"logprobs":None,"finish_reason":finish}],
+                    **({"usage":None} if include_usage else {}),**extra}
         try:
             raw=await self._bridge_collect(text,model,timeout,response)
             try:
@@ -928,6 +933,8 @@ class APIServer:
                 if message["content"] is not None:
                     # Emit validated content only. This is buffered SSE, not token-by-token upstream streaming.
                     await self._send_sse(response,chunk({"content":message["content"]}))
+                if message.get("refusal") is not None:
+                    await self._send_sse(response,chunk({"refusal":message["refusal"]}))
                 if message.get("tool_calls"):
                     calls=[{"index":i,**call} for i,call in enumerate(message["tool_calls"])]
                     await self._send_sse(response,chunk({"tool_calls":calls}))
@@ -936,8 +943,9 @@ class APIServer:
                     await response.write(b"data: [DONE]\n\n")
                     await response.write_eof()
             else:
+                message={"refusal":None,"annotations":[],**message}
                 response=web.json_response({"id":cid,"object":"chat.completion","created":created,"model":model,
-                    **extra,"choices":[{"index":0,"message":message,"finish_reason":finish}]},headers=headers)
+                    **extra,"choices":[{"index":0,"message":message,"logprobs":None,"finish_reason":finish}]},headers=headers)
             self._last_conv_id=conv_id
             self._last_successful_send_at=time.time()
             self._successful_responses+=1

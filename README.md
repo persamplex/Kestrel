@@ -4,9 +4,9 @@
 
 Kestrel is an independent evolution of Web2API, not a local inference engine. Use supported provider APIs for production model workloads and only use browser integrations where the destination explicitly authorizes the intended automation. Respect authentication, access controls, quotas, and rate limits.
 
-## Status — 0.4.25 / Update 15.2.1 (2026-12-06)
+## Status — 0.4.25 / Update 15.2.2 (2026-12-06)
 
-The optional JSON protocol bridge is now available (enabled by default in the overlay image). It translates textual history and function definitions to a JSON prompt, validates the completed model output, and maps it to JSON or buffered SSE. Function calls are suggestions for the client to validate and execute, not native provider tool calls. See [JSON Bridge and API diagnostics](docs/update15-json.md). The Update 15.1 live benchmark below remains historical; no live Update 15.2.1 model request has been validated.
+The optional JSON protocol bridge is now available (enabled by default in the overlay image). It translates textual history and function definitions to a JSON prompt, validates the completed model output, and maps it to JSON or buffered SSE. Function calls are suggestions for the client to validate and execute, not native provider tool calls. See [JSON Bridge and API diagnostics](docs/update15-json.md). The Update 15.1 live benchmark below remains historical; no live Update 15.2.2 model request has been validated.
 
 | Component | Status |
 | --- | --- |
@@ -17,7 +17,7 @@ The optional JSON protocol bridge is now available (enabled by default in the ov
 | Health and metrics | Authenticated liveness/readiness, starvation/timeout degradation, operation-level resource observations |
 | Chat Completions | Explicit text-only JSON/SSE subset; unsupported parameters rejected |
 | Latest operator-reported live sample | 10/10 HTTP 200, 10/10 correct answers, zero pool acquisition timeouts; 117.578 s across five paired rounds |
-| Validation | 208 REST tests passed, one skipped; 32 owned-fixture tests passed; 17 isolated Chromium checks passed |
+| Validation | 214 REST tests passed, one skipped; 32 owned-fixture tests passed; 17 isolated Chromium checks passed |
 
 **Experimental integration; not a production-ready guarantee.** The latest sample reached 100% success, but one acquisition took 19.951 s against a 20 s deadline, two tabs were evicted under pressure, and reserve capacity temporarily reached zero. Longer authorized load, SSE, continuation and fault-recovery validation remain necessary. Use supported provider APIs for production model workloads. Browser account access alone does not establish authorization for automation.
 
@@ -72,7 +72,7 @@ The fixture uses the `KESTREL_` settings described in its [release notes](labs/o
 
 ## Validation
 
-Current source validation: **240 passing unit tests** (208 REST and 32 owned-fixture), one skipped, plus 17 standalone Chromium checks. The following fixture and deployment measurements are historical Update 09/10 observations. They are not measurements of Update 15.1. The paired fixture benchmark used a disposable, network-disabled Chromium container.
+Current source validation: **246 passing unit tests** (214 REST and 32 owned-fixture), one skipped, plus 17 standalone Chromium checks. The following fixture and deployment measurements are historical Update 09/10 observations. They are not measurements of Update 15.1. The paired fixture benchmark used a disposable, network-disabled Chromium container.
 
 | Isolated paired benchmark | Shared session | Independent sessions |
 | --- | ---: | ---: |

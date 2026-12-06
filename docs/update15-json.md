@@ -1,7 +1,7 @@
-# Kestrel Update 15.2.1 — JSON bridge and diagnostics
+# Kestrel Update 15.2.2 — JSON bridge and diagnostics
 
 The package remains 0.4.25. The authenticated metrics endpoint reports runtime
-revision 15.2.1 and json_bridge_enabled. The JSON bridge is an experimental
+revision 15.2.2 and json_bridge_enabled. The JSON bridge is an experimental
 text adapter, not native provider tool calling or guaranteed structured output.
 Use only with authorized browser access; use supported APIs for production.
 
@@ -21,6 +21,33 @@ must be declared and permitted by tool_choice. Arguments must parse as an
 object; supported schemas are validated locally. Strict tool and response
 schemas are limited to a bounded local subset (no external references).
 The client is responsible for validating and authorizing any actual tool action.
+
+## Chat Completions message compatibility
+
+The request contract follows the supported text/function subset of the official
+[Chat Completions create reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create).
+Replayed assistant response objects may include annotations, null audio, or
+client-only extensions. The bridge normalizes input by role, retaining
+text, participant names, refusals, historical function calls and tool-result
+linkage. Other nonsemantic metadata is omitted from the model prompt.
+Omitted message paths (up to 32, filtered for common secret patterns) are
+reported in X-Kestrel-Ignored-Message-Fields and authenticated metrics.
+Use documented content and tool-call fields for task-critical data; do not
+put instructions in extension fields. Nonempty media fields, unsupported
+content-part types and malformed historical calls are rejected explicitly.
+The adapter accepts tool-result text without an ID for legacy clients, but
+does not invent linkage. Custom tools and deprecated top-level functions/
+function_call remain unsupported.
+
+The response includes nullable logprobs and refusal; annotations is an empty
+array unless supported citation information is available (this adapter does
+not create citations). An explicit model refusal is accepted as a terminal
+result even when a tool choice or JSON response schema was requested. See
+[streaming events](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events).
+For include_usage=true the adapter sends null usage in stream chunks but
+does not send a fabricated final usage-total chunk. Stream obfuscation is
+not implemented. This is intentionally a compatible subset, not the
+complete OpenAI API contract.
 
 Known engine-control fields such as max_completion_tokens, reasoning_effort,
 temperature and stream_options.include_usage are accepted but not implemented.
@@ -49,7 +76,7 @@ Filter by the X-Request-ID returned by Chat Completions:
 docker logs --since 30m <container> 2>&1 | grep -F '<request-id>'
 ```
 
-API request records bounded field names/types, aggregate role counts, tool
+API request records bounded field names/types, aggregate role counts, aggregate message field counts, tool
 counts and allowed boolean flags. API event records receipt, validation,
 model attempts and JSON validation. API result records every admitted
 completion's final status, actual HTTP status, elapsed time, submission state,
@@ -85,10 +112,10 @@ The five-minute limit applies to arming, not retention.
 Run the offline regression, lab and Chromium fixture commands from
 [Update 15.1 notes](update15.md), substituting the new image tag. With the
 bridge marker disabled in the fixture runtime, the tests exercise both
-legacy and explicitly enabled JSON modes. Expected: 208 REST passes,
+legacy and explicitly enabled JSON modes. Expected: 214 REST passes,
 one skip, 32 lab passes and 17 Chromium checks. Fixtures include 136 messages,
 function calls, invalid output, one same-chat repair, uncertain-send refusal,
-SSE failure, request correlation and capture limits. No live model calls
+SSE failure, request correlation, capture limits, response-object replay, text content parts and explicit refusals. No live model calls
 were performed during this maintenance release. Production suitability
 requires an authorized live integration and sustained-load validation.
 

@@ -20,10 +20,14 @@ def validate_chat(body):
             trace["bridge_ignored_parameters"]=keys
             trace["json_bridge"]=True
         error=json_bridge.validate(body)
+        if error is None and trace is not None and "bridge_ignored_message_fields" not in trace:
+            _,fields=json_bridge.normalize_messages(body["messages"])
+            trace["bridge_ignored_message_fields"]=fields
         if trace is not None and "bridge_validation" not in trace:
             trace["bridge_validation"]="accepted" if error is None else "rejected"
             audit_event("validation",outcome=trace["bridge_validation"],
-                        ignored_parameters=trace.get("bridge_ignored_parameters",[]))
+                        ignored_parameters=trace.get("bridge_ignored_parameters",[]),
+                        ignored_message_fields=trace.get("bridge_ignored_message_fields",[]))
         return error
     if not isinstance(body,dict):
         return invalid("Request body must be an object")

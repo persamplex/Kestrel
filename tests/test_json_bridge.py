@@ -42,6 +42,49 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaises(bridge.BridgeError):bridge.parse_reply(json.dumps({"content":"{}","tool_calls":[]}),body)
         body["response_format"]["json_schema"]["schema"]={"$ref":"https://example.invalid/schema"}
         self.assertEqual(bridge.validate(body).status,400)
+    def test_response_metadata_roundtrip_and_fields(self):
+        msgs=[{"role":"user","content":"fixture"},
+              {"role":"assistant","content":"reply","refusal":None,"annotations":[],
+               "audio":None,"reasoning_content":"private-extra","provider_metadata":{"secret":"private-extra"},"tool_calls":None}]
+        body={**BODY,"messages":msgs,"modalities":["text"],"stream_options":{"include_usage":True,"include_obfuscation":True}}
+        self.assertIsNone(bridge.validate(body))
+        cleaned,omitted=bridge.normalize_messages(msgs)
+        self.assertEqual(cleaned[-1],{"role":"assistant","content":"reply","refusal":None,"tool_calls":None})
+        self.assertIn("messages[1].annotations",omitted)
+        self.assertIn("messages[1].reasoning_content",omitted)
+        self.assertNotIn("private-extra",bridge.prompt(body,body["model"]))
+        self.assertIn("stream_options.include_obfuscation",bridge.ignored(body))
+
+    def test_text_parts_and_refusal_history(self):
+        msgs=[{"role":"developer","content":[{"type":"text","text":"fixture","prompt_cache_breakpoint":{"mode":"explicit"}}]},
+              {"role":"user","content":"fixture"},
+              {"role":"assistant","content":[{"type":"refusal","refusal":"fixture refusal"}]},
+              {"role":"assistant","content":None,"refusal":"fixture refusal"}]
+        self.assertIsNone(bridge.validate({**BODY,"messages":msgs}))
+        cleaned,omitted=bridge.normalize_messages(msgs)
+        self.assertEqual(cleaned[0]["content"],[{"type":"text","text":"fixture"}])
+        self.assertIn("messages[0].content[0].prompt_cache_breakpoint",omitted)
+        self.assertEqual(cleaned[-1]["refusal"],"fixture refusal")
+
+    def test_exact_nested_error_paths_and_no_media_drop(self):
+        for msg,param in (
+            ({"role":"assistant","content":"fixture","audio":{"id":"fixture"}},"messages[1].audio"),
+            ({"role":"user","content":[{"type":"image_url","image_url":{}}]},"messages[1].content[0].type"),
+            ({"role":"assistant","content":None,"tool_calls":[{"id":"call_x","type":"custom","custom":{}}]},"messages[1].tool_calls[0].type"),
+            ({"role":"assistant","content":"fixture","name":123},"messages[1].name")):
+            r=bridge.validate({**BODY,"messages":[{"role":"user","content":"fixture"},msg]})
+            self.assertEqual(r.status,400)
+            self.assertEqual(json.loads(r.text)["error"]["param"],param)
+
+    def test_refusal_is_valid_even_if_schema_or_tool_choice_required(self):
+        out=json.dumps({"content":None,"tool_calls":[],"refusal":"fixture refusal"})
+        msg,finish=bridge.parse_reply(out,{**BODY,"tool_choice":"required","response_format":{"type":"json_object"}})
+        self.assertEqual(finish,"stop")
+        self.assertEqual(msg["refusal"],"fixture refusal")
+        self.assertIsNone(msg["content"])
+        with self.assertRaises(bridge.BridgeError):
+            bridge.parse_reply(json.dumps({"content":"answer","tool_calls":[],"refusal":"fixture refusal"}),BODY)
+
     def test_unsupported_images_and_nonfunction_tools(self):
         for extra in ({"tools":[{"type":"web_search"}]},{"n":2},{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{}}]}]}):
             self.assertEqual(bridge.validate({**BODY,**extra}).status,400)
@@ -108,6 +151,32 @@ class BridgeHTTPTests(fixture.OwnedPoolTests):
         self.assertNotIn("usage",d)
         self.assertIn("max_completion_tokens",r.headers["X-Kestrel-Ignored-Parameters"])
         self.assertEqual(self.sent[0][2]["request"]["messages"],BODY["messages"])
+    async def test_bridge_replayed_output_is_accepted(self):
+        self.responses=[ANSWER,ANSWER]
+        first=await self.bridge_post({**BODY,"stream":False})
+        result=await first.json()
+        msg=result["choices"][0]["message"]
+        self.assertIsNone(msg["refusal"])
+        self.assertEqual(msg["annotations"],[])
+        self.assertIsNone(result["choices"][0]["logprobs"])
+        history=BODY["messages"]+[dict(msg,reasoning_content="private-extension"),{"role":"user","content":"continue"}]
+        second=await self.bridge_post({**BODY,"messages":history,"stream":False})
+        self.assertEqual(second.status,200)
+        self.assertIn("messages[4].annotations",second.headers["X-Kestrel-Ignored-Message-Fields"])
+        self.assertIn("messages[4].reasoning_content",self.api._kestrel.samples[-1]["bridge_ignored_message_fields"])
+        self.assertNotIn("reasoning_content",self.sent[-1][2]["request"]["messages"][4])
+
+    async def test_bridge_refusal_stream(self):
+        self.responses=[json.dumps({"content":None,"tool_calls":[],"refusal":"fixture refusal"})]
+        r=await self.bridge_post({**BODY,"tool_choice":"required"})
+        raw=await r.text()
+        rows=[json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        self.assertTrue(any(x["choices"][0]["delta"].get("refusal")=="fixture refusal" for x in rows))
+        self.assertTrue(all(x["usage"] is None and x["choices"][0]["logprobs"] is None for x in rows))
+        self.assertEqual(rows[-1]["choices"][0]["finish_reason"],"stop")
+        self.assertIn("data: [DONE]",raw)
+        self.assertEqual(len(self.sent),1)
+
     async def test_bridge_stream_tool_calls(self):
         self.responses=[CALL]
         r=await self.bridge_post(BODY)

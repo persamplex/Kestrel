@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.25 — Update 15.2.2 (2026-12-06)
+
+- Normalize replayed message objects by role. Preserve text, assistant refusals and historical function-call IDs/arguments. Omit response-only and client metadata (e.g. annotations or reasoning_content) from browser prompts; report bounded omitted paths in headers and metrics.
+- Accept text content parts with optional cache metadata, text modalities and stream_options.include_obfuscation. Reject unsupported non-text modalities with an exact field path. Support up to 128 function definitions.
+- Align Chat Completions response and SSE choice fields with the official schema: nullable logprobs, refusal, empty annotations when no citations are available, and null usage on requested stream chunks. Do not invent token counts or a final usage-total chunk. Refusals are valid results even under structured-output/tool-choice constraints.
+- Regression: 214 REST passes, one skip, 32 lab passes and 17 isolated Chromium checks. Offline response replay covered; live model compliance and SDK integration remain unverified.
+
 ## 0.4.25 — Update 15.2.1 (2026-12-06)
 
 - Add opt-in JSON protocol bridge for text conversations and client-side function call proposals. Validate output before returning JSON or buffered SSE; allow at most one format-only repair after verified completion in the same owned conversation. Never replay an uncertain send.
