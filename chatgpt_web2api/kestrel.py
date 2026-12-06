@@ -66,6 +66,7 @@ class Runtime:
         self.rejected = 0
         self.status = Counter()
         self.samples = deque(maxlen=256)
+        self.dispatcher_status = None
 
     @web.middleware
     async def middleware(self, request, handler):
@@ -137,4 +138,5 @@ class Runtime:
         methods = Counter()
         for sample in successful:
             methods.update(sample.get("cdp_methods", {}))
-        return web.json_response({"version":"kestrel-"+__version__,"cdp_methods_window":dict(methods),"inflight":self.inflight,"limit":self.limit,"browser_workers_per_process":1,"execution_mode":"serialized","queue_timeout_seconds":self.queue_seconds,"rejected":self.rejected,"statuses":dict(self.status),"window":len(self.samples),"success_latency":summary})
+        dispatcher = self.dispatcher_status() if self.dispatcher_status else None
+        return web.json_response({"version":"kestrel-"+__version__,"cdp_methods_window":dict(methods),"inflight":self.inflight,"limit":self.limit,"browser_workers_per_process":1,"execution_mode":"async-dispatch-serialized" if dispatcher else "serialized",**({"dispatcher":dispatcher} if dispatcher else {}),"queue_timeout_seconds":self.queue_seconds,"rejected":self.rejected,"statuses":dict(self.status),"window":len(self.samples),"success_latency":summary})

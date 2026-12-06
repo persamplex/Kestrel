@@ -99,11 +99,19 @@ class APIServer:
         self._last_project_id: str | None = None
 
         self._kestrel = Runtime(self._check_auth)
+        from .rest_driver_queue import RestDriverQueue
+        queue_enabled = os.getenv("KESTREL_ASYNC_DRIVER_QUEUE", "0")
+        if queue_enabled not in ("0", "1"):
+            raise ValueError("KESTREL_ASYNC_DRIVER_QUEUE must be 0 or 1")
+        self._async_queue = RestDriverQueue(self._kestrel) if queue_enabled == "1" else None
         self.app = web.Application(client_max_size=10 * 1024 * 1024, middlewares=[self._kestrel.middleware])
         self.app.on_response_prepare.append(self._kestrel.headers)
         self.app.router.add_get("/metrics", self._kestrel.metrics)
-        self.app.router.add_post("/v1/chat/completions", self._handle_chat)
-        self.app.router.add_post("/chat/completions", self._handle_chat)
+        chat_handler = self._dispatch_chat if self._async_queue else self._handle_chat
+        self.app.router.add_post("/v1/chat/completions", chat_handler)
+        self.app.router.add_post("/chat/completions", chat_handler)
+        if self._async_queue:
+            self.app.cleanup_ctx.append(self._async_queue.lifecycle)
         self.app.router.add_get("/v1/models", self._handle_models)
         self.app.router.add_get("/v1/projects", self._handle_projects)
         self.app.router.add_get("/health", self._handle_health)
@@ -329,6 +337,9 @@ class APIServer:
             projects = []
         return web.json_response({"object": "list", "data": projects})
 
+    async def _dispatch_chat(self, request: web.Request) -> web.Response:
+        return await self._async_queue.handle(request, self._handle_chat)
+
     async def _handle_chat(self, request: web.Request) -> web.Response:
         if err := self._check_auth(request):
             return err
@@ -466,7 +477,15 @@ class APIServer:
                 _port, _key = self._cdp_port, None
             queued_at=time.monotonic()
             mark("queue_enter")
-            async with queue_slot(self._request_queue, self._kestrel.queue_seconds):
+            queue_seconds = self._kestrel.queue_seconds
+            if self._async_queue:
+                trace = active_trace.get()
+                if trace is not None:
+                    queue_seconds -= time.monotonic() - trace["marks"]["queue_enter"]
+                if queue_seconds <= 0:
+                    mark("queue_expired")
+                    raise QueueDeadline("Local request queue deadline exceeded; message not submitted")
+            async with queue_slot(self._request_queue, queue_seconds):
                 mark("local_lock")
                 async with MutationLock(_port, _key):
                     mark("lock_acquired")
@@ -852,6 +871,7 @@ class APIServer:
                     )
         except RateLimitError as e:
             resp["send_failed"] = True
+            resp["rate_limit_retry_after"] = e.retry_after
             # Mid-stream throttle (rare after pre-flight). Status is locked at
             # 200, so we can't upgrade to 429; surface as an inline error chunk
             # with a recognizable marker so clients can detect it.
