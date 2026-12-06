@@ -1,5 +1,7 @@
 # Kestrel 0.4.24 — owned Chromium fixture release candidate
 
+**Project goal: Chromium/CDP-based Web2API.** Kestrel is intended to expose an OpenAI-compatible API for authorized browser-based web-service integrations, with isolated conversation sessions, asynchronous dispatch, bounded browser resources and streaming. It is not a local inference engine and does not replace Chromium with Qwen or Ollama. The 0.4.24 owned HTML fixture is a development and validation environment, not the final product. Integration with the legacy Web2API runtime and a destination that explicitly permits automation remains outstanding; no production readiness or real-model performance is claimed.
+
 **Source-only candidate, not deployed or validated.** The operational 0.4.19-lab
 and V10 containers are unchanged. The inherited browser runtime is unchanged.
 The new entry point serves only a deterministic local HTML fixture in a fresh
