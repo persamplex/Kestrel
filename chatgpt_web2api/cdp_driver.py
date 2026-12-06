@@ -350,8 +350,18 @@ class CDPDriver:
         *,
         parallel_tabs: bool = False,
         existing_target: str | None = None,
+        register_owned: bool = True,
+        owned_model_home: bool = False,
+        owned_ui_prepare=None,
+        submission_guard=None,
+        owned_background=False,
     ) -> None:
         self.port = cdp_port
+        self._submission_guard = submission_guard
+        self._owned_background = owned_background
+        self._foreground_lease = None
+        self._owned_ui_prepare = owned_ui_prepare
+        self._owned_home = "https://chatgpt.com/?model=auto" if owned_model_home else "https://chatgpt.com/"
         # PR4/5: when True, owned-tab creation is mandatory (no shared-tab
         # fallback) and the resolver grants per-target locks. Config validates
         # tab_mode=owned when this is True; here we just store the flag.
@@ -370,7 +380,7 @@ class CDPDriver:
         from .tab_registry import TabRegistry
 
         self.instance_id = instance_id or TabRegistry.derive_instance_id(cdp_port=cdp_port)
-        self._tab_registry = TabRegistry(self.instance_id) if tab_mode == "owned" else None
+        self._tab_registry = TabRegistry(self.instance_id) if tab_mode == "owned" and register_owned else None
         self._heartbeat_task: asyncio.Task | None = None
         self._ws = None
         self._msg_id = 0
@@ -606,6 +616,8 @@ class CDPDriver:
         # the MCP process on startup. Best-effort: a False return falls through
         # to _refresh_token, which has its own retry loop as a safety net.
         await self._wait_for_chatgpt_ready()
+        if self._owned_ui_prepare is not None:
+            await self._owned_ui_prepare(self)
         await self._refresh_token()
         # Establish the send-readiness invariant before connect() returns: a
         # connected driver must be able to type a message. connect() may have
@@ -616,14 +628,15 @@ class CDPDriver:
         # unauthenticated page. Best-effort: a failure logs and falls through
         # (send_and_stream has its own defensive check); it does not abort
         # startup, since reads (list_models etc.) work without a composer.
-        try:
-            await self._ensure_send_ready()
-        except Exception as e:
-            logger.warning(
-                "connect(): send-readiness not established (%s) — reads still "
-                "work; sends will fail until the tab reaches a chat page",
-                e,
-            )
+        if self._owned_ui_prepare is None:
+            try:
+                await self._ensure_send_ready()
+            except Exception as e:
+                logger.warning(
+                    "connect(): send-readiness not established (%s) — reads still "
+                    "work; sends will fail until the tab reaches a chat page",
+                    e,
+                )
         # Start the heartbeat lease for our owned tab (R3), so a long
         # generation (60-90s) doesn't let the lease expire and let another
         # process reclaim our tab mid-stream. Background task, cancelled in
@@ -888,7 +901,10 @@ class CDPDriver:
         then looks up the new tab's webSocketDebuggerUrl via /json/list.
         Returns the page WS URL. Sets self._target_id.
         """
-        resp = await self._browser_cdp("Target.createTarget", {"url": "https://chatgpt.com/"})
+        params = {"url": self._owned_home}
+        if self._owned_background:
+            params["background"] = True
+        resp = await self._browser_cdp("Target.createTarget", params)
         if "error" in resp:
             raise RuntimeError(f"Target.createTarget failed: {resp['error']}")
         self._target_id = resp.get("result", {}).get("targetId")
@@ -1772,17 +1788,21 @@ class CDPDriver:
         else:
             initial_count = await self._read_assistant_count_baseline()
 
+        mark("baseline_end")
         # A2 Step 2: identity-listener health check.
         capture_scope = None
         if self._identity_listener is not None:
             await self._identity_listener.reenable_if_stale()
 
+        mark("listener_check_end")
         # A2 Step 3+4: arm capture scope + build fallback anchor.
         # The fallback anchor captures pre-send state (backend node-ids/times
         # or wall-clock) for dual-anchor correlation if UUID capture fails.
         fallback_anchor = await self._capture_pre_send_fallback_anchor(text)
+        mark("anchor_end")
         try:
             submitted_text = await self.type_message(text)
+            mark("composer_input_end")
             if submitted_text is not None and submitted_text != text:
                 text = submitted_text
                 fallback_anchor = replace(fallback_anchor, sent_text=text)
@@ -1793,8 +1813,17 @@ class CDPDriver:
                     conversation_id=self._current_conv_id,
                     target_id=self._target_id,
                 )
+            mark("guard_start")
+            foreground = self._foreground_lease
+            if foreground is not None:
+                await foreground.verify()
+            elif self._submission_guard is not None:
+                await self._submission_guard(self)
+            mark("guard_end")
             await self.click_send()
             mark("submitted")
+            if foreground is not None:
+                foreground.release()
 
             # A2 Step 6: wait for the IdentityListener to capture the UUID.
             captured_uuid = None

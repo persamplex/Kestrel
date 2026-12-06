@@ -47,6 +47,29 @@ class DraftRecoveryTests(unittest.IsolatedAsyncioTestCase):
         saved.assert_called_once_with("draft", True)
         self.assertEqual([x.args[1]["key"] for x in d._cdp.await_args_list], ["a","a","Backspace","Backspace"])
 
+    async def test_multiline_archived_before_exact_selection(self):
+        snap={"text":"one\n\ntwo","document":123,"paragraphs":["one","two"],"raw":"onetwo"}
+        d=self.driver([snap,True,True])
+        with patch("chatgpt_web2api.draft_recovery.enabled", return_value=True), patch("chatgpt_web2api.draft_recovery.archive") as saved, patch("chatgpt_web2api.draft_recovery.wait_dom", AsyncMock(return_value=True)):
+            self.assertTrue(await recover_plain_draft(d, False))
+        saved.assert_called_once_with(snap["text"],False,paragraphs=snap["paragraphs"])
+        self.assertIn("cloneContents().textContent",d._js_strict.await_args_list[2].args[0])
+        self.assertEqual([x.args[1]["key"] for x in d._cdp.await_args_list],["a","a","Backspace","Backspace"])
+
+    async def test_multiline_missing_structure_never_mutates(self):
+        d=self.driver([{"text":"one\ntwo","document":123}])
+        with patch("chatgpt_web2api.draft_recovery.enabled",return_value=True), patch("chatgpt_web2api.draft_recovery.archive") as saved:
+            self.assertFalse(await recover_plain_draft(d,False))
+        saved.assert_not_called()
+        d._cdp.assert_not_called()
+
+    async def test_multiline_selection_mismatch_never_deletes(self):
+        d=self.driver([{"text":"one\n\ntwo","document":123,"paragraphs":["one","two"],"raw":"onetwo"},True,False])
+        with patch("chatgpt_web2api.draft_recovery.enabled",return_value=True), patch("chatgpt_web2api.draft_recovery.archive") as saved:
+            self.assertFalse(await recover_plain_draft(d,False))
+        saved.assert_called_once()
+        self.assertEqual([x.args[1]["key"] for x in d._cdp.await_args_list],["a","a"])
+
     def test_archive_is_private_and_never_overwrites(self):
         with tempfile.TemporaryDirectory() as t:
             p=Path(t)/"drafts"

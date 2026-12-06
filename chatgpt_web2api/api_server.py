@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import hashlib
 import contextvars
+from contextlib import AsyncExitStack
 import asyncio
 import hmac
 import json
@@ -62,7 +63,8 @@ class APIServer:
     """OpenAI-compatible API backed by CDP automation."""
 
     def __init__(
-        self, config: Config, driver: CDPDriver, breakers: BreakerRegistry | None = None
+        self, config: Config, driver: CDPDriver, breakers: BreakerRegistry | None = None,
+        *, internal_worker=False, rate_guard=None, failed_requests=None, foreground_gate=None,
     ) -> None:
         self._config = config
         self._driver = driver
@@ -70,12 +72,15 @@ class APIServer:
         self._parallel_tabs = config.chatgpt.parallel_tabs
         self._temporary_default = os.getenv("W2A_TEMPORARY_CHAT", "").lower() in {"1","true","yes"}
         self._using_temporary = False
-        self._failed_requests = {}
+        self._failed_requests = {} if failed_requests is None else failed_requests
+        self._rate_guard = rate_guard
+        self._foreground_gate = foreground_gate
+        self._internal_worker = internal_worker
         self._request_queue = asyncio.Lock()
         self._warm_task = None
         from .warm_state import WarmState
         self._warm_state = WarmState()
-        self._warm_enabled = os.getenv("W2A_WARM_SHADOW", "0") == "1"
+        self._warm_enabled = not internal_worker and os.getenv("W2A_WARM_SHADOW", "0") == "1"
 
         from .recovery_manager import RecoveryManager
         self._recovery = RecoveryManager(driver)
@@ -100,16 +105,23 @@ class APIServer:
 
         self._kestrel = Runtime(self._check_auth)
         from .rest_driver_queue import RestDriverQueue
-        queue_enabled = os.getenv("KESTREL_ASYNC_DRIVER_QUEUE", "0")
-        if queue_enabled not in ("0", "1"):
-            raise ValueError("KESTREL_ASYNC_DRIVER_QUEUE must be 0 or 1")
-        self._async_queue = RestDriverQueue(self._kestrel) if queue_enabled == "1" else None
+        queue_enabled = "0" if internal_worker else os.getenv("KESTREL_ASYNC_DRIVER_QUEUE", "0")
+        if queue_enabled not in ("0", "1", "pool"):
+            raise ValueError("KESTREL_ASYNC_DRIVER_QUEUE must be 0, 1 or pool")
+        if queue_enabled == "pool":
+            from .rest_owned_pool import RestOwnedPool
+            self._async_queue = RestOwnedPool(self)
+            self._warm_enabled = False
+        else:
+            self._async_queue = RestDriverQueue(self._kestrel) if queue_enabled == "1" else None
         self.app = web.Application(client_max_size=10 * 1024 * 1024, middlewares=[self._kestrel.middleware])
         self.app.on_response_prepare.append(self._kestrel.headers)
         self.app.router.add_get("/metrics", self._kestrel.metrics)
         chat_handler = self._dispatch_chat if self._async_queue else self._handle_chat
         self.app.router.add_post("/v1/chat/completions", chat_handler)
         self.app.router.add_post("/chat/completions", chat_handler)
+        if queue_enabled == "pool":
+            self.app.router.add_post("/v1/conversations/prepare", self._async_queue.prepare_conversation)
         if self._async_queue:
             self.app.cleanup_ctx.append(self._async_queue.lifecycle)
         self.app.router.add_get("/v1/models", self._handle_models)
@@ -301,6 +313,9 @@ class APIServer:
         # Current-state summary, distinct from the historical/latching last_error.
         open_kinds = [k.value for k in BreakerKind if self._breakers.is_open(k)]
 
+        pool_status = self._async_queue.health() if hasattr(self._async_queue, "health") else None
+        if pool_status is not None and not pool_status["ready"] and status in ("starting", "healthy"):
+            status = "degraded"
         return web.json_response(
             {
                 "status": status,
@@ -309,7 +324,9 @@ class APIServer:
                 "driver_connected": driver_connected,
                 "requests_served": self._request_count,
                 "successful_responses": self._successful_responses,
-                "ready": bool(chrome_running and driver_connected and not open_kinds),
+                "ready": bool(chrome_running and driver_connected and not open_kinds
+                              and (pool_status is None or pool_status["ready"])),
+                **({"pool": pool_status} if pool_status is not None else {}),
                 "verified_response": self._last_successful_send_at is not None,
                 "started_at": self._started_at,
                 "last_successful_send_at": self._last_successful_send_at,
@@ -478,7 +495,7 @@ class APIServer:
             queued_at=time.monotonic()
             mark("queue_enter")
             queue_seconds = self._kestrel.queue_seconds
-            if self._async_queue:
+            if self._async_queue or self._internal_worker:
                 trace = active_trace.get()
                 if trace is not None:
                     queue_seconds -= time.monotonic() - trace["marks"]["queue_enter"]
@@ -507,57 +524,63 @@ class APIServer:
                     await self._check_circuit_or_recover()
 
                     now = time.monotonic()
-                    self._failed_requests = {k:v for k,v in self._failed_requests.items() if v > now}
+                    for key in [k for k,v in self._failed_requests.items() if v <= now]:
+                        self._failed_requests.pop(key, None)
                     if fingerprint in self._failed_requests:
                         logger.warning("Repeated failed request blocked before browser interaction")
                         return web.json_response({"error": {"message": "Duplicate of a recently failed request",
                             "type": "invalid_request_error", "code": "duplicate_failed_request"}},
                             status=422, headers={"x-should-retry":"false"})
                     try:
-                        # No implicit conversation sharing between API requests.
-                        mark("recovery_start")
-                        await self._recovery.prepare()
-                        mark("recovery_end")
-                        mark("navigation_start")
-                        nav_started = time.monotonic()
-                        if temporary:
-                            if not await self._warm_state.consume(self._driver,effort):
-                                await self._driver.navigate_new_chat(temporary=True)
+                        async with AsyncExitStack() as ui_stack:
+                            if self._foreground_gate and not conversation_id:
+                                await ui_stack.enter_async_context(self._foreground_gate.scope(self._driver))
+                            # No implicit conversation sharing between API requests.
+                            mark("recovery_start")
+                            await self._recovery.prepare()
+                            mark("recovery_end")
+                            mark("navigation_start")
+                            nav_started = time.monotonic()
+                            if temporary:
+                                if not await self._warm_state.consume(self._driver,effort):
+                                    await self._driver.navigate_new_chat(temporary=True)
+                                else:
+                                    logger.info("Smart warm view validated; navigation reused")
+                            elif conversation_id:
+                                self._warm_state.invalidate()
+                                await self._driver.navigate_conversation(conversation_id)
                             else:
-                                logger.info("Smart warm view validated; navigation reused")
-                        elif conversation_id:
-                            self._warm_state.invalidate()
-                            await self._driver.navigate_conversation(conversation_id)
-                        else:
-                            self._warm_state.invalidate()
-                            await self._driver.navigate_new_chat(gizmo_id=project_id)
-                            self._last_project_id = project_id
+                                self._warm_state.invalidate()
+                                await self._driver.navigate_new_chat(gizmo_id=project_id)
+                                self._last_project_id = project_id
 
-                        mark("navigation_end")
-                        logger.info("Pre-send navigation %.3fs",time.monotonic()-nav_started)
-                        self._using_temporary = temporary
-                        controls = UI(self._driver)
-                        mark("validation_start")
-                        mode_started = time.monotonic()
-                        await controls.set_effort(effort)
-                        if temporary:
-                            await controls.unpersonalized()
-                        mark("validation_end")
-                        logger.info("Pre-send mode/privacy %.3fs",time.monotonic()-mode_started)
-                        if conversation_id:
-                            url = await self._driver._js_strict("location.href")
-                            if not self._driver._is_url_at_conversation(url, conversation_id):
-                                raise RuntimeError("Requested conversation not confirmed")
-                        successful_before = self._last_successful_send_at
-                        if stream:
-                            response = await self._stream_response(request, response_model, full_text, timeout)
-                        else:
-                            response = await self._full_response(request, response_model, full_text, timeout)
-                        if not response.get("send_failed", False):
-                            if (temporary and response.status == 200 and
-                                self._last_successful_send_at != successful_before):
-                                self._schedule_warm_shadow(effort, request_number)
-                            return response
+                            mark("navigation_end")
+                            logger.info("Pre-send navigation %.3fs",time.monotonic()-nav_started)
+                            if self._foreground_gate and conversation_id:
+                                await ui_stack.enter_async_context(self._foreground_gate.scope(self._driver))
+                            self._using_temporary = temporary
+                            controls = UI(self._driver)
+                            mark("validation_start")
+                            mode_started = time.monotonic()
+                            await controls.set_effort(effort)
+                            if temporary:
+                                await controls.unpersonalized()
+                            mark("validation_end")
+                            logger.info("Pre-send mode/privacy %.3fs",time.monotonic()-mode_started)
+                            if conversation_id:
+                                url = await self._driver._js_strict("location.href")
+                                if not self._driver._is_url_at_conversation(url, conversation_id):
+                                    raise RuntimeError("Requested conversation not confirmed")
+                            successful_before = self._last_successful_send_at
+                            if stream:
+                                response = await self._stream_response(request, response_model, full_text, timeout)
+                            else:
+                                response = await self._full_response(request, response_model, full_text, timeout)
+                            if not response.get("send_failed", False):
+                                if (temporary and response.status == 200 and
+                                    self._last_successful_send_at != successful_before):
+                                    self._schedule_warm_shadow(effort, request_number)
+                                return response
                     except (Exception, asyncio.CancelledError) as exc:
                         self._warm_state.invalidate()
                         self._recovery.mark_failed(exc)
@@ -585,10 +608,12 @@ class APIServer:
         pre-prepare). Does NOT drive a chat send — recovery is a lightweight
         ``/api/auth/session`` token fetch via ``driver.recover_auth()``.
         """
+        if self._rate_guard is not None:
+            self._rate_guard.check()
         open_kind = self._breakers.first_open()
         if open_kind is None:
             return
-        if open_kind is BreakerKind.AUTH_EXPIRED:
+        if open_kind is BreakerKind.AUTH_EXPIRED and self._rate_guard is None:
             if await self._driver.recover_auth():
                 # Auth restored — re-check in case another breaker is also open.
                 open_kind = self._breakers.first_open()
@@ -614,12 +639,18 @@ class APIServer:
         - Everything else stays a 500 ``server_error`` (a real failure, not
           retriable).
         """
-        from .model_modes import ModeUnavailable
+        from .model_modes import ModeUnavailable, ModelPickerUnavailable, ForegroundUnavailable
+        if isinstance(exc, (ModelPickerUnavailable, ForegroundUnavailable)):
+            code = "model_picker_unavailable" if isinstance(exc, ModelPickerUnavailable) else "foreground_unavailable"
+            return web.json_response({"error":{"message":str(exc),"code":code,
+                "type":"server_error","message_submitted":False}},status=503)
         if isinstance(exc, QueueDeadline):
             return web.json_response({"error":{"message":str(exc),"code":"queue_timeout","type":"server_error"}},status=503)
         if isinstance(exc, ModeUnavailable):
-            return web.json_response({"error":{"message":str(exc),"code":"model_or_privacy_unavailable"}},status=503)
+            return web.json_response({"error":{"message":str(exc),"code":"model_or_privacy_unavailable","type":"server_error"}},status=503)
         if isinstance(exc, RateLimitError):
+            if self._rate_guard is not None and not getattr(exc, "local_cooldown", False):
+                self._rate_guard.note_rate_limit(exc.retry_after)
             retry_after = str(int(exc.retry_after))
             return web.json_response(
                 {
@@ -634,6 +665,8 @@ class APIServer:
                 headers={"Retry-After": retry_after},
             )
         if isinstance(exc, AuthExpiredError):
+            if self._rate_guard is not None:
+                self._rate_guard.block_auth()
             return web.json_response(
                 {
                     "error": {
@@ -870,6 +903,8 @@ class APIServer:
                         },
                     )
         except RateLimitError as e:
+            if self._rate_guard is not None and not getattr(e, "local_cooldown", False):
+                self._rate_guard.note_rate_limit(e.retry_after)
             resp["send_failed"] = True
             resp["rate_limit_retry_after"] = e.retry_after
             # Mid-stream throttle (rare after pre-flight). Status is locked at
@@ -895,6 +930,8 @@ class APIServer:
                 },
             )
         except AuthExpiredError:
+            if self._rate_guard is not None:
+                self._rate_guard.block_auth()
             resp["send_failed"] = True
             # Session expired mid-stream (status locked at 200). Surface with a
             # recognizable marker so clients can prompt re-login.

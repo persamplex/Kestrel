@@ -160,7 +160,7 @@ class Service:
 
         cfg = self._config
 
-        runner = web.AppRunner(self._server.app)
+        runner = web.AppRunner(self._server.app, handler_cancellation=bool(self._server._async_queue))
         await runner.setup()
 
         site = web.TCPSite(runner, cfg.server.host, cfg.server.port)

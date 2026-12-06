@@ -67,6 +67,8 @@ class Runtime:
         self.status = Counter()
         self.samples = deque(maxlen=256)
         self.dispatcher_status = None
+        self.execution_mode = "serialized"
+        self.browser_workers = 1
 
     @web.middleware
     async def middleware(self, request, handler):
@@ -104,6 +106,17 @@ class Runtime:
                 "navigation_ms":("navigation_start","navigation_end"),
                 "validation_ms":("validation_start","validation_end"),
                 "submit_ms":("send_start","submitted"),
+                "request_to_send_ms":("received","submitted"),
+                "pool_acquire_ms":("pool_acquire_start","pool_acquire_end"),
+                "foreground_wait_ms":("foreground_wait_start","foreground_wait_end"),
+                "foreground_activation_ms":("foreground_wait_end","foreground_ready"),
+                "baseline_ms":("send_start","baseline_end"),
+                "listener_check_ms":("baseline_end","listener_check_end"),
+                "anchor_ms":("listener_check_end","anchor_end"),
+                "composer_input_ms":("anchor_end","composer_input_end"),
+                "guard_ms":("guard_start","guard_end"),
+                "send_click_ms":("guard_end","submitted"),
+                "send_to_first_content_ms":("submitted","first_content"),
                 "ack_ms":("submitted","acknowledged"),
                 "ttft_ms":("received","first_content"),
                 "generation_observed_ms":("first_content","last_content"),
@@ -131,7 +144,7 @@ class Runtime:
             return error
         successful = [s for s in self.samples if s["status"] == "200"]
         summary = {}
-        for k in ("total_ms","queue_ms","mutation_lock_ms","recovery_ms","navigation_ms","validation_ms","submit_ms","ack_ms","ttft_ms","generation_observed_ms","completion_observed_ms","finalization_ms","observer_wait_ms","observer_total_ms","post_ack_ms","cdp_calls"):
+        for k in ("total_ms","queue_ms","mutation_lock_ms","recovery_ms","navigation_ms","validation_ms","submit_ms","request_to_send_ms","pool_acquire_ms","foreground_wait_ms","foreground_activation_ms","baseline_ms","listener_check_ms","anchor_ms","composer_input_ms","guard_ms","send_click_ms","send_to_first_content_ms","ack_ms","ttft_ms","generation_observed_ms","completion_observed_ms","finalization_ms","observer_wait_ms","observer_total_ms","post_ack_ms","cdp_calls"):
             values = sorted(s[k] for s in successful if k in s)
             if values:
                 summary[k] = {"n":len(values),"p50":values[math.ceil(.5*len(values))-1],"p95":values[math.ceil(.95*len(values))-1]}
@@ -139,4 +152,4 @@ class Runtime:
         for sample in successful:
             methods.update(sample.get("cdp_methods", {}))
         dispatcher = self.dispatcher_status() if self.dispatcher_status else None
-        return web.json_response({"version":"kestrel-"+__version__,"cdp_methods_window":dict(methods),"inflight":self.inflight,"limit":self.limit,"browser_workers_per_process":1,"execution_mode":"async-dispatch-serialized" if dispatcher else "serialized",**({"dispatcher":dispatcher} if dispatcher else {}),"queue_timeout_seconds":self.queue_seconds,"rejected":self.rejected,"statuses":dict(self.status),"window":len(self.samples),"success_latency":summary})
+        return web.json_response({"version":"kestrel-"+__version__,"cdp_methods_window":dict(methods),"inflight":self.inflight,"limit":self.limit,"browser_workers_per_process":self.browser_workers,"execution_mode":self.execution_mode,**({"dispatcher":dispatcher} if dispatcher else {}),"queue_timeout_seconds":self.queue_seconds,"rejected":self.rejected,"statuses":dict(self.status),"window":len(self.samples),"success_latency":summary})

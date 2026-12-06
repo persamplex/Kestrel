@@ -20,6 +20,7 @@ class TestKestrel(unittest.IsolatedAsyncioTestCase):
             count_cdp()
             entered.set()
             await release.wait()
+            mark("submitted")
             mark("first_content")
             mark("last_content")
             return web.json_response({"answer":"fixture"})
@@ -42,6 +43,9 @@ class TestKestrel(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(m["rejected"],1)
             self.assertEqual(m["inflight"],0)
             self.assertEqual(m["success_latency"]["cdp_calls"]["p50"],1)
+            self.assertIn("request_to_send_ms",m["success_latency"])
+            self.assertIn("send_to_first_content_ms",m["success_latency"])
+            self.assertGreaterEqual(m["success_latency"]["request_to_send_ms"]["p50"],0)
             self.assertEqual(m["statuses"],{"200":1,"queue_full":1})
 
     async def test_queue_timeout_no_leaked_lock(self):

@@ -176,45 +176,36 @@ class ChatGPTDom:
     async def type_message(self, text: str) -> str:
         """Populate the composer and return the text expected in its send POST."""
         d = self._driver
-        # Focus the composer. Try the ProseMirror textbox first, then the
-        # legacy textarea fallback. Returns which one was focused (or
-        # 'no composer') so the verify step reads the right element.
-        focus_result = await d._js(
-            "(function() {"
-            f"  var el = {visible_editor(json.dumps(COMPOSER_SELECTOR))};"
-            "  if (el) { el.focus(); return 'composer'; }"
-            f"  var fb = {visible_editor(json.dumps(COMPOSER_FALLBACK_SELECTOR))};"
-            "  if (fb) { fb.focus(); return 'fallback'; }"
-            "  return 'no composer';"
-            "})()"
+        # Focus and inspect the same editor in one round trip. A failed
+        # focus is not a valid input target; never type into the active page
+        # merely because a matching element exists.
+        focus_result = await d._js_strict(
+            "(()=>{"
+            f"let e={visible_editor(json.dumps(COMPOSER_SELECTOR))};"
+            "let target='composer';"
+            f"if(!e){{e={visible_editor(json.dumps(COMPOSER_FALLBACK_SELECTOR))};target='fallback';}}"
+            "if(!e||e.matches(':disabled,[aria-disabled=true],[readonly]')||"
+            "!(e.isContentEditable||e.tagName==='TEXTAREA'))return null;"
+            "e.focus();if(e!==document.activeElement)return null;"
+            "return {target,empty:!(e.value||e.textContent||'').trim()};})()"
         )
-        if focus_result not in {"composer", "fallback"}:
+        if (not isinstance(focus_result, dict)
+                or focus_result.get("target") not in {"composer", "fallback"}
+                or type(focus_result.get("empty")) is not bool):
             await d._capture_selector_diagnostic("composer (type_message)")
             if d._breakers:
                 d._breakers.record_failure(BreakerKind.COMPOSER_SEND_READINESS)
             from .cdp_driver import SendReadinessError
-
-            raise SendReadinessError("No composer found")
-        focused_target = focus_result  # 'composer' or 'fallback'
+            raise SendReadinessError("No focusable editable composer found")
+        focused_target = focus_result["target"]
 
         if sys.platform == "win32":
             return await self._paste_message(text, focused_target)
 
-        # Long contenteditable input sets a range within the editor itself.
-        # The keyboard selection remains the normal path for other input.
-        if focused_target == "composer" and len(text) > 4096:
+        if (focused_target == "composer" and len(text) > 4096) or focus_result["empty"]:
             await self._insert_message(text, focused_target)
         else:
-            # Empty, focused editor: insert directly, avoiding select-all and
-            # its fixed delay. Nonempty editors keep the existing safe path.
-            selector = COMPOSER_SELECTOR if focused_target == "composer" else COMPOSER_FALLBACK_SELECTOR
-            empty = await d._js_strict(
-                "(()=>{const e="+visible_editor(json.dumps(selector))+";return !!e&&e===document.activeElement&&!(e.value||e.textContent||'').trim();})()"
-            )
-            if empty is True:
-                await self._insert_message(text, focused_target)
-            else:
-                await self._select_and_insert(text, focused_target)
+            await self._select_and_insert(text, focused_target)
         # Verify the composer holds EXACTLY the intended input (canonicalized),
         # not just "is non-empty". With ProseMirror contenteditable, a stale or
         # partially-cleared composer passes a non-empty check while corrupting

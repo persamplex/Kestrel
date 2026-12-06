@@ -14,6 +14,12 @@ ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 class ModeUnavailable(RuntimeError):
     pass
 
+class ModelPickerUnavailable(ModeUnavailable):
+    """The requested public model menu could not be verified before sending."""
+
+class ForegroundUnavailable(ModeUnavailable):
+    """The owned browser tab could not be focused before sending."""
+
 def resolve_mode(name, temporary=False):
     if not isinstance(name,str):
         raise ValueError("Invalid model")
@@ -86,7 +92,7 @@ class UI:
                 return
             except ModeUnavailable as exc:
                 if attempt:
-                    raise ModeUnavailable("GPT-6.2 model menu unavailable after verified reopen") from exc
+                    raise ModelPickerUnavailable("GPT-6.2 model menu unavailable after verified reopen") from exc
                 logger.info("Model family menu did not hydrate; reopening once before send")
                 await self.close_menu()
                 await asyncio.sleep(.2)

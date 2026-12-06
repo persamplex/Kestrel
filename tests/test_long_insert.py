@@ -3,6 +3,26 @@ from unittest.mock import AsyncMock, MagicMock
 from chatgpt_web2api.chatgpt_dom import ChatGPTDom
 
 class Insert(unittest.IsolatedAsyncioTestCase):
+    async def test_focus_and_empty_probe_single_read(self):
+        d=MagicMock()
+        d._js_strict=AsyncMock(return_value={"target":"composer","empty":True})
+        d._cdp=AsyncMock(return_value={})
+        d._verify_composer_text=AsyncMock(return_value=True)
+        self.assertEqual(await ChatGPTDom(d).type_message("fixture"),"fixture")
+        d._js_strict.assert_awaited_once()
+        d._cdp.assert_awaited_once_with("Input.insertText",{"text":"fixture"},timeout=15,_retry=False)
+        d._verify_composer_text.assert_awaited_once()
+
+    async def test_unfocused_composer_cannot_insert(self):
+        from chatgpt_web2api.cdp_driver import SendReadinessError
+        d=MagicMock()
+        d._js_strict=AsyncMock(return_value=None)
+        d._cdp=AsyncMock()
+        d._capture_selector_diagnostic=AsyncMock()
+        with self.assertRaises(SendReadinessError):
+            await ChatGPTDom(d).type_message("fixture")
+        d._cdp.assert_not_called()
+
     async def test_long(self):
         text = ("س"*4095 + "\r\n" + "🙂test\n"*9000)[:47670]
         driver = MagicMock()

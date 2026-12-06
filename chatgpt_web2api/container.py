@@ -15,6 +15,9 @@ def profile_state(config):
 
 
 def main():
+    mode_file = Path("/app/kestrel-driver-mode")
+    if mode_file.is_file():
+        os.environ.setdefault("KESTREL_ASYNC_DRIVER_QUEUE", mode_file.read_text().strip())
     config = Config.load()
     if not config.server.api_keys:
         raise SystemExit("Set W2A_API_KEYS to one or more comma-separated API keys")
@@ -27,7 +30,8 @@ def main():
         )
         with opener.open(request, timeout=5) as response:
             status = json.load(response)
-        if not (status["chrome_running"] and status["cdp_connected"]) or status["open_breakers"]:
+        if (not (status["chrome_running"] and status["cdp_connected"]) or status["open_breakers"]
+                or status.get("pool", {}).get("pool_closed", False)):
             raise SystemExit(1)
         return
 

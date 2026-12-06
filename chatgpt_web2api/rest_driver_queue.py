@@ -16,6 +16,7 @@ class RestDriverQueue:
         )
         self.cooldown_until = 0.0
         runtime.dispatcher_status = self.status
+        runtime.execution_mode = "async-dispatch-serialized"
 
     async def lifecycle(self, app):
         async with self.engine:
