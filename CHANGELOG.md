@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.25 — Update 15.2.1 (2026-12-06)
+
+- Add opt-in JSON protocol bridge for text conversations and client-side function call proposals. Validate output before returning JSON or buffered SSE; allow at most one format-only repair after verified completion in the same owned conversation. Never replay an uncertain send.
+- Accept known unsupported control hints without fabricating usage or enforcing unavailable generation settings; expose ignored parameters in response headers. Support a bounded local JSON Schema subset.
+- Correlate request, validation, model-attempt, repair and result diagnostics by request ID. Record final HTTP status, submission state, tool-call counts, aggregate input shape and fixed error categories, not message content.
+- Add operator-armed private one-shot parsed JSON capture (five-minute arming window, maximum five retained files, explicit operator cleanup).
+- Declare JSON Schema dependency; build the overlay image with selectable bridge mode. Synchronize runtime and prior legacy TTL fix.
+- Offline validation: 208 REST tests passed, one skipped; 32 lab tests and 17 isolated Chromium checks passed. Live JSON bridge behavior remains unverified.
+
 ## 0.4.25 — Update 11–15.1 (2026-12-06)
 
 - Synchronize the verified deployed Python runtime through Update 15.1, including text-only API contract, stage deadlines, unbounded generation observation with transport checks, and authenticated health endpoints.

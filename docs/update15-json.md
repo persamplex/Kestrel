@@ -1,0 +1,96 @@
+# Kestrel Update 15.2.1 — JSON bridge and diagnostics
+
+The package remains 0.4.25. The authenticated metrics endpoint reports runtime
+revision 15.2.1 and json_bridge_enabled. The JSON bridge is an experimental
+text adapter, not native provider tool calling or guaranteed structured output.
+Use only with authorized browser access; use supported APIs for production.
+
+## Configuration
+
+Set KESTREL_JSON_BRIDGE=1 before starting the process. If the variable is
+absent, /app/kestrel-json-bridge-mode containing 1 enables it. The overlay image
+uses build argument KESTREL_JSON_BRIDGE_MODE=1 by default; set it to 0 for the
+legacy strict text path. Explicit environment settings take precedence. Change
+mode only while idle. Preserve existing authentication and owned-tab guards.
+
+The bridge preserves text conversation history (including tool results), and
+uses a JSON envelope with caller-supplied task context and function definitions.
+It does not elevate caller system/developer roles to actual platform roles.
+Output must parse as a single object with content and tool_calls. Function names
+must be declared and permitted by tool_choice. Arguments must parse as an
+object; supported schemas are validated locally. Strict tool and response
+schemas are limited to a bounded local subset (no external references).
+The client is responsible for validating and authorizing any actual tool action.
+
+Known engine-control fields such as max_completion_tokens, reasoning_effort,
+temperature and stream_options.include_usage are accepted but not implemented.
+They are listed in X-Kestrel-Ignored-Parameters; token usage is never fabricated.
+Unsupported image/audio input, non-function tools and multiple choices remain
+rejected. Streaming is buffered SSE: keepalive comments while collecting,
+then validated content/tool call chunks and a terminal finish reason. An SSE
+error can occur after HTTP 200; no success [DONE] is emitted on error.
+
+A malformed completed response can trigger one format-only correction in
+the same verified owned chat, under account, identity and composer guards.
+No correction after incomplete/uncertain submission, no retry loop, and no
+automatic tool execution. Actual model compliance is not guaranteed.
+
+## API diagnostics
+
+Read the container log on the host:
+
+```sh
+docker logs -f --tail 50 <container> 2>&1 | grep --line-buffered -E 'API request|API event|API result|API rejected|API access'
+```
+
+Filter by the X-Request-ID returned by Chat Completions:
+
+```sh
+docker logs --since 30m <container> 2>&1 | grep -F '<request-id>'
+```
+
+API request records bounded field names/types, aggregate role counts, tool
+counts and allowed boolean flags. API event records receipt, validation,
+model attempts and JSON validation. API result records every admitted
+completion's final status, actual HTTP status, elapsed time, submission state,
+ignored fields, attempt durations/outcomes, finish reason, tool call count
+and fixed error labels. Authentication and queue rejections receive separate
+request IDs without reading the request body. Recent authenticated metrics are
+bounded to 32 entries. Legacy latency metrics retain first-attempt timestamps;
+per-attempt bridge timings are separate. No prompt, response body, API key,
+tool arguments or raw metadata values are recorded by these structured events.
+Untrusted field names are bounded and filtered for common secret patterns;
+avoid putting secrets in field names. Other existing browser logs are not
+a comprehensive privacy audit.
+
+## Private diagnostic capture
+
+Capture is off unless an operator explicitly arms it. For one authenticated,
+parsed chat request within five minutes, as the container service user:
+
+```sh
+docker exec <container> sh -c 'umask 077; mkdir -p /data/.api-capture; chmod 700 /data/.api-capture; touch /data/.api-capture/capture-next; chmod 600 /data/.api-capture/capture-next'
+```
+
+Files are private (0700 directory, 0600 files), capped at five files and
+10 MiB each. Capture saves parsed JSON, not the original wire bytes or auth
+headers. An authenticated request from any client may consume the marker;
+arm only in a controlled single-client window. Captured payloads can contain
+sensitive conversation/tool data; delete them explicitly when no longer
+needed. Never commit or publish captures, browser profile data or credentials.
+The five-minute limit applies to arming, not retention.
+
+## Verification
+
+Run the offline regression, lab and Chromium fixture commands from
+[Update 15.1 notes](update15.md), substituting the new image tag. With the
+bridge marker disabled in the fixture runtime, the tests exercise both
+legacy and explicitly enabled JSON modes. Expected: 208 REST passes,
+one skip, 32 lab passes and 17 Chromium checks. Fixtures include 136 messages,
+function calls, invalid output, one same-chat repair, uncertain-send refusal,
+SSE failure, request correlation and capture limits. No live model calls
+were performed during this maintenance release. Production suitability
+requires an authorized live integration and sustained-load validation.
+
+The server's public HTTP proxy is deployment-local and is not included in
+the source release. Use TLS or a private tunnel for credentials.

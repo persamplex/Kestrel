@@ -7,6 +7,24 @@ def invalid(message,param=None,code="invalid_request"):
     return web.json_response({"error":{"message":message,"type":"invalid_request_error","param":param,"code":code}},status=400)
 
 def validate_chat(body):
+    from .kestrel import record_request_shape,active_trace,audit_event
+    record_request_shape(body)
+    from . import json_bridge
+    trace=active_trace.get()
+    if trace is not None and not trace.get("capture_checked"):
+        trace["capture_checked"]=True
+        json_bridge.capture_once(body,trace["id"])
+    if json_bridge.enabled():
+        if trace is not None and isinstance(body,dict):
+            keys=json_bridge.ignored(body) if isinstance(body.get("stream_options"),(dict,type(None))) else []
+            trace["bridge_ignored_parameters"]=keys
+            trace["json_bridge"]=True
+        error=json_bridge.validate(body)
+        if trace is not None and "bridge_validation" not in trace:
+            trace["bridge_validation"]="accepted" if error is None else "rejected"
+            audit_event("validation",outcome=trace["bridge_validation"],
+                        ignored_parameters=trace.get("bridge_ignored_parameters",[]))
+        return error
     if not isinstance(body,dict):
         return invalid("Request body must be an object")
     for field in body:

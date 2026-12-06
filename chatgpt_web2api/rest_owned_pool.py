@@ -995,12 +995,15 @@ class RestOwnedPool:
         if (error := self.guard_response()) is not None:
             return error
         try:
-            body = await request.json()
+            from . import json_bridge
+            body = await request.json(loads=json_bridge.strict_loads) if json_bridge.enabled() else await request.json()
             from .api_contract import validate_chat
             if (error := validate_chat(body)) is not None:
                 return error
             key = self.session_key(body)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
+            from .kestrel import audit_event
+            audit_event("validation",outcome="invalid_json_or_identifier")
             return self.error(400, "invalid_request", "Invalid request JSON or conversation identifier")
         if not self.can_accept():
             return self.error(503, "pool_not_ready", "Browser pool not ready; message not submitted")

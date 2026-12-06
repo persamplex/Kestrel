@@ -5,7 +5,11 @@ WORKDIR /app
 COPY chatgpt_web2api /app/chatgpt_web2api
 COPY labs/owned_async/ /app/labs/owned_async/
 COPY pyproject.toml README.md /app/
+ARG KESTREL_JSON_BRIDGE_MODE=1
+RUN case "$KESTREL_JSON_BRIDGE_MODE" in 0|1) ;; *) exit 1 ;; esac \
+    && printf "%s\n" "$KESTREL_JSON_BRIDGE_MODE" > /app/kestrel-json-bridge-mode \
+    && python -c "import jsonschema"
 ENV PYTHONPATH=/app KESTREL_MAX_INFLIGHT=8 KESTREL_QUEUE_SECONDS=30
 LABEL org.opencontainers.image.title="Web2API Kestrel" org.opencontainers.image.version="0.4.25" \
-      org.kestrel.runtime.revision="15.1"
+      org.kestrel.runtime.revision="15.2.1"
 USER web2api

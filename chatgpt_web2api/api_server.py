@@ -21,7 +21,7 @@ import time
 import uuid
 
 from aiohttp import web
-from .kestrel import Runtime, QueueDeadline, queue_slot, mark, active_trace
+from .kestrel import Runtime, QueueDeadline, queue_slot, mark, active_trace, audit_event
 from .stage_deadline import StageDeadline, stage_deadline
 
 from .breakers import BreakerKind, BreakerRegistry, CircuitOpenError
@@ -393,11 +393,13 @@ class APIServer:
         self._request_count += 1
         request_number = self._request_count
 
+        from . import json_bridge
         try:
-            body = await request.json()
-        except json.JSONDecodeError:
+            body = await request.json(loads=json_bridge.strict_loads) if json_bridge.enabled() else await request.json()
+        except (ValueError,TypeError,RecursionError):
+            audit_event("validation",outcome="invalid_json")
             return web.json_response(
-                {"error": {"message": "Invalid JSON", "type": "invalid_request_error"}},
+                {"error": {"message": "Invalid JSON", "type": "invalid_request_error","code":"invalid_json"}},
                 status=400,
             )
 
@@ -440,35 +442,37 @@ class APIServer:
         if "conversation_url" in body:
             return web.json_response({"error":{"message":"Use conversation_id, not conversation_url"}},status=400)
 
-        # Build conversation text from all messages
-        # Includes prior assistant context for stateless clients (OpenAI SDK)
+        bridge=json_bridge.enabled()
+        # The protocol bridge preserves the complete supplied message history
+        # and tool descriptions as JSON instead of flattening tool turns.
         system_parts = []
         conversation_lines = []
         user_msg_count = 0
 
-        for msg in messages:
-            role = msg.get("role", "")
-            content = msg.get("content", "")
-            if isinstance(content, list):
-                content = "\n".join(
-                    p.get("text", "") if isinstance(p, dict) else str(p) for p in content
-                )
-            else:
-                content = str(content)
+        if not bridge:
+            for msg in messages:
+                role = msg.get("role", "")
+                content = msg.get("content", "")
+                if isinstance(content, list):
+                    content = "\n".join(
+                        p.get("text", "") if isinstance(p, dict) else str(p) for p in content
+                    )
+                else:
+                    content = str(content)
 
-            if role in ("system","developer"):
-                system_parts.append(content)
-            elif role == "user":
-                conversation_lines.append(f"[User]\n{content}")
-                user_msg_count += 1
-            elif role == "assistant":
-                conversation_lines.append(f"[Assistant]\n{content}")
+                if role in ("system","developer"):
+                    system_parts.append(content)
+                elif role == "user":
+                    conversation_lines.append(f"[User]\n{content}")
+                    user_msg_count += 1
+                elif role == "assistant":
+                    conversation_lines.append(f"[Assistant]\n{content}")
 
         # Do not silently drop prior messages. The request size and composer
         # deadlines bound the supported text-only input path.
 
         # Verify at least one user message exists
-        if user_msg_count == 0:
+        if user_msg_count == 0 and not bridge:
             return web.json_response(
                 {"error": {"message": "No user message", "type": "invalid_request_error"}},
                 status=400,
@@ -479,18 +483,25 @@ class APIServer:
         if system_parts:
             prefix = "[System Instructions]\n" + "\n".join(system_parts) + "\n\n"
         full_text = prefix + "\n".join(conversation_lines)
+        if bridge:
+            try:
+                full_text=json_bridge.prompt(body,model)
+                if len(full_text.encode("utf-8"))>json_bridge.MAX_JSON:
+                    raise ValueError("JSON request too large")
+            except (ValueError,TypeError,UnicodeError,RecursionError):
+                return json_bridge.invalid("Request cannot be encoded as bounded JSON","messages")
 
         model_slug = "gpt-6.2-thinking" if effort != "instant" else "gpt-6.2"
         response_model = model
         timeout = None if self._internal_worker else self._config.server.request_timeout
 
         logger.info(
-            "Request #%d: model=%s->%s conv=%s project=%s stream=%s message_chars=%d",
+            "Request #%d: model=%s->%s continuing=%s project_selected=%s stream=%s message_chars=%d",
             self._request_count,
             model,
             model_slug,
-            conversation_id,
-            project_id,
+            bool(conversation_id),
+            bool(project_id),
             stream,
             len(full_text),
         )
@@ -609,7 +620,9 @@ class APIServer:
                                 if not self._driver._is_url_at_conversation(url, conversation_id):
                                     raise RuntimeError("Requested conversation not confirmed")
                             successful_before = self._last_successful_send_at
-                            if stream:
+                            if bridge:
+                                response=await self._bridge_response(request,response_model,full_text,timeout,body)
+                            elif stream:
                                 response = await self._stream_response(request, response_model, full_text, timeout)
                             else:
                                 response = await self._full_response(request, response_model, full_text, timeout)
@@ -628,9 +641,16 @@ class APIServer:
                     return response
 
         except Exception as e:
-            logger.error("Chat error: %s", e, exc_info=True)
-            self._last_error = f"{type(e).__name__}: {e}"
+            if bridge:
+                logger.warning("JSON bridge request failed type=%s",type(e).__name__)
+                self._last_error=type(e).__name__
+            else:
+                logger.error("Chat error: %s", e, exc_info=True)
+                self._last_error = f"{type(e).__name__}: {e}"
             response = self._error_response(e)
+            if bridge and response.status==500:
+                response=web.json_response({"error":{"message":"Browser request failed; do not automatically resubmit",
+                    "type":"server_error","code":"browser_error"}},status=500)
             response.headers["x-should-retry"] = "false"
             return response
 
@@ -677,6 +697,10 @@ class APIServer:
           retriable).
         """
         from .model_modes import ModeUnavailable, ModelPickerUnavailable, ForegroundUnavailable
+        from .json_bridge import BridgeError
+        if isinstance(exc,BridgeError):
+            return web.json_response({"error":{"message":"Browser did not return valid protocol JSON; no automatic replay",
+                "type":"server_error","code":"invalid_model_json","param":None}},status=502,headers={"x-should-retry":"false"})
         if isinstance(exc, (ModelPickerUnavailable, ForegroundUnavailable)):
             code = "model_picker_unavailable" if isinstance(exc, ModelPickerUnavailable) else "foreground_unavailable"
             return web.json_response({"error":{"message":str(exc),"code":code,
@@ -774,6 +798,172 @@ class APIServer:
         )
 
     # ── Response formatters ───────────────────────────────────
+
+    async def _bridge_collect(self, text, model, timeout, response=None, *, repair=False):
+        from .completion_detector import DetectorBudgets
+        from .json_bridge import BridgeError,MAX_REPLY
+        backend_model="gpt-6.2-thinking" if model.endswith(("-medium","-high")) else "gpt-6.2"
+        budgets=DetectorBudgets.from_config(self._config.chatgpt,backend_model)
+        source=self._driver.send_and_stream(text,timeout=timeout,budgets=budgets,model=backend_model)
+        trace=active_trace.get()
+        attempt={"kind":"repair" if repair else "initial","outcome":"incomplete","submission_state":"not_submitted"}
+        started=time.monotonic()
+        if trace is not None:
+            trace.setdefault("bridge_attempts",[]).append(attempt)
+            trace["_bridge_active_attempt"]=attempt
+        audit_event("model_attempt_started",kind=attempt["kind"],input_chars=len(text))
+        chunks=[];size=0;terminal=False;oversized=False;completed=False
+        iterator=self._stream_keepalive(response,source) if response is not None else source
+        try:
+            async for chunk in iterator:
+                if chunk.delta:
+                    mark("first_content")
+                    mark("last_content",replace=True)
+                    size+=len(chunk.delta)
+                    if size>MAX_REPLY:oversized=True
+                    if not oversized:chunks.append(chunk.delta)
+                if chunk.finish_reason:
+                    if chunk.finish_reason!="stop":raise RuntimeError("Unexpected terminal reason")
+                    terminal=True
+            completed=True
+        finally:
+            try:
+                await iterator.aclose()
+            finally:
+                attempt.update(elapsed_ms=round((time.monotonic()-started)*1000,3),
+                               output_chars=size,outcome="oversized" if completed and terminal and oversized else "complete" if completed and terminal else "incomplete")
+                if trace is not None:trace.pop("_bridge_active_attempt",None)
+                audit_event("model_attempt_finished",**attempt)
+        if not terminal:raise RuntimeError("Response ended without verified completion")
+        return "" if oversized else "".join(chunks)
+
+    async def _bridge_repair(self,identity,model,timeout,response):
+        """One new format-only turn, only after verified completion and same owned chat."""
+        from .json_bridge import BridgeError,REPAIR
+        from .model_modes import ID_RE
+        from .rest_owned_pool import OwnedDriverBrowser
+        from urllib.parse import urlparse,parse_qs
+        d=self._driver
+        target,socket,initial_document=identity
+        if (not self._foreground_gate or not target or not d.has_owned_target or
+                d.target_id!=target or d._ws is not socket):
+            raise BridgeError("Repair refused: owned identity unavailable")
+        # No navigation, no replay, no repair when the account guard blocks.
+        await self._check_circuit_or_recover()
+        cid=d._current_conv_id
+        async def route():
+            value=await d._js_strict("location.href",timeout=3)
+            if not isinstance(value,str):raise BridgeError("Repair route unavailable")
+            if self._using_temporary:
+                u=urlparse(value)
+                if u.scheme!="https" or u.netloc!="chatgpt.com" or u.path!="/" or parse_qs(u.query).get("temporary-chat")!=["true"]:
+                    raise BridgeError("Temporary repair route not verified")
+            elif not isinstance(cid,str) or not ID_RE.fullmatch(cid) or not d._is_url_at_conversation(value,cid):
+                raise BridgeError("Repair conversation not verified")
+            return value
+        before=await route()
+        doc=await d._js_strict("performance.timeOrigin",timeout=3)
+        if type(doc) not in (int,float):raise BridgeError("Repair document unavailable")
+        if self._using_temporary and doc!=initial_document:
+            raise BridgeError("Temporary repair document changed")
+        async with self._foreground_gate.scope(d) as lease:
+            await lease.verify()
+            if d.target_id!=target or d._ws is not socket or await route()!=before or await d._js_strict("performance.timeOrigin",timeout=3)!=doc:
+                raise BridgeError("Repair identity changed")
+            if await d._js_strict(OwnedDriverBrowser.recycle_safe_expression(),timeout=3) is not True:
+                raise BridgeError("Repair composer is not safely empty")
+            await lease.verify()
+            trace=active_trace.get()
+            if trace is not None:trace["bridge_repair_attempted"]=True
+            logger.info("JSON bridge format-only correction started")
+            return await self._bridge_collect(json.dumps(REPAIR,ensure_ascii=False,separators=(",",":")),model,timeout,response,repair=True)
+
+    async def _bridge_response(self,request,model,text,timeout,body):
+        from .json_bridge import BridgeError,parse_reply,ignored
+        from .model_modes import public_conversation_id
+        d=self._driver
+        initial_document=await d._js_strict("performance.timeOrigin",timeout=3) if self._using_temporary else None
+        identity=(d.target_id,d._ws,initial_document)
+        response=None
+        cid="chatcmpl-"+uuid.uuid4().hex[:29]
+        created=int(time.time())
+        hints=ignored(body)
+        headers={"X-Kestrel-JSON-Bridge":"1"}
+        if hints:headers["X-Kestrel-Ignored-Parameters"]=",".join(hints)
+        if body.get("stream",False):
+            await self._check_circuit_or_recover()
+            response=web.StreamResponse(headers={**headers,"Cache-Control":"no-cache","X-Accel-Buffering":"no"})
+            response.content_type="text/event-stream"
+            await response.prepare(request)
+        def chunk(delta,finish=None,**extra):
+            return {"id":cid,"object":"chat.completion.chunk","created":created,"model":model,
+                    "choices":[{"index":0,"delta":delta,"finish_reason":finish}],**extra}
+        try:
+            raw=await self._bridge_collect(text,model,timeout,response)
+            try:
+                message,finish=parse_reply(raw,body)
+            except BridgeError as exc:
+                trace=active_trace.get()
+                if trace is not None:
+                    trace["bridge_invalid_first_response"]=True
+                    trace["bridge_initial_failure_reason"]=exc.reason
+                audit_event("json_validation",attempt="initial",outcome="invalid",reason=exc.reason)
+                try:
+                    raw=await self._bridge_repair(identity,model,timeout,response)
+                    message,finish=parse_reply(raw,body)
+                except BridgeError as repair_error:
+                    if trace is not None:trace["bridge_failure_reason"]=repair_error.reason
+                    audit_event("json_validation",attempt="repair",outcome="failed",reason=repair_error.reason)
+                    raise
+                if trace is not None:trace["bridge_repair_succeeded"]=True
+            trace=active_trace.get()
+            if trace is not None:
+                trace.update(bridge_finish_reason=finish,bridge_tool_call_count=len(message.get("tool_calls",[])),
+                             bridge_response_chars=len(raw))
+            audit_event("json_validation",outcome="valid",finish_reason=finish,tool_call_count=len(message.get("tool_calls",[])))
+            conv_id=public_conversation_id(model,d._current_conv_id)
+            extra={"conversation_id":conv_id} if conv_id is not None else {}
+            if response is not None:
+                await self._send_sse(response,chunk({"role":"assistant","content":""}))
+                if message["content"] is not None:
+                    # Emit validated content only. This is buffered SSE, not token-by-token upstream streaming.
+                    await self._send_sse(response,chunk({"content":message["content"]}))
+                if message.get("tool_calls"):
+                    calls=[{"index":i,**call} for i,call in enumerate(message["tool_calls"])]
+                    await self._send_sse(response,chunk({"tool_calls":calls}))
+                await self._send_sse(response,chunk({},finish,**extra))
+                async with stage_deadline("stream_write",10):
+                    await response.write(b"data: [DONE]\n\n")
+                    await response.write_eof()
+            else:
+                response=web.json_response({"id":cid,"object":"chat.completion","created":created,"model":model,
+                    **extra,"choices":[{"index":0,"message":message,"finish_reason":finish}]},headers=headers)
+            self._last_conv_id=conv_id
+            self._last_successful_send_at=time.time()
+            self._successful_responses+=1
+            return response
+        except (ConnectionResetError,BrokenPipeError,asyncio.CancelledError):
+            if response is not None:response["send_failed"]=True
+            raise
+        except Exception as exc:
+            if response is None:raise
+            response["send_failed"]=True
+            if isinstance(exc,RateLimitError):
+                if self._rate_guard is not None and not getattr(exc,"local_cooldown",False):self._rate_guard.note_rate_limit(exc.retry_after)
+                response["rate_limit_retry_after"]=exc.retry_after
+            if isinstance(exc,AuthExpiredError) and self._rate_guard is not None:self._rate_guard.block_auth()
+            logger.warning("JSON bridge stream failed: %s",type(exc).__name__)
+            error=self._error_response(exc)
+            payload=json.loads(error.text)
+            trace=active_trace.get()
+            if trace is not None:
+                from .api_audit import error_fields
+                trace["bridge_stream_error"]=error_fields(error)
+            if error.status>=500 and not isinstance(exc,BridgeError):
+                payload["error"]["message"]="Browser response could not be completed; do not automatically resubmit"
+            await self._send_sse(response,payload)
+            async with stage_deadline("stream_write",10):await response.write_eof()
+            return response
 
     async def _full_response(
         self, request: web.Request, model: str, text: str, timeout: float
