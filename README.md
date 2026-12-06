@@ -2,6 +2,22 @@
 
 **Kestrel is an independent performance-focused evolution of web2api, built to compete with and eventually outperform Sam's V10.**
 
+## Current Status — v0.4.17
+
+- 104 automated tests passed, 1 skipped.
+- 32 local Chromium checks passed.
+- Improved active conversation detection.
+- Improved draft-aware navigation and conversation reuse.
+- Five-minute conversation keep-alive.
+
+### Known Issues
+
+Live API validation for v0.4.17 remains unverified because the test tool call was blocked by safety checks.
+
+Unnecessary page reloads may still introduce significant latency. Multi-tab management and fully incremental streaming remain unimplemented.
+
+No performance improvement is claimed until live benchmarks are successfully completed.
+
 ## Live results (2026-12-05)
 
 | Run | V10 | Kestrel | HTTP |
