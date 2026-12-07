@@ -59,7 +59,6 @@ def main():
         from .hybrid_browser import main as hybrid_main
         asyncio.run(hybrid_main())
         return
-    print("Open noVNC to sign in or complete verification. The password is in /data/.login/password.", flush=True)
     from .server_login import main as run_browser
 
     asyncio.run(run_browser(keep_browser=True))

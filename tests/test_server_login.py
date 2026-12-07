@@ -1,10 +1,12 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from chatgpt_web2api.server_login import cdp_command, session_ready
+from chatgpt_web2api.server_login import cdp_command, novnc_url, session_ready, vnc_password
 
 
 class ServerLoginTests(unittest.IsolatedAsyncioTestCase):
@@ -44,3 +46,35 @@ class ServerLoginTests(unittest.IsolatedAsyncioTestCase):
     async def test_does_not_connect_to_remote_debugger(self):
         with self.assertRaisesRegex(ValueError, "Unexpected Chrome"):
             await cdp_command("ws://example.org/cdp", "Browser.close")
+
+
+class ContainerLoginTests(unittest.TestCase):
+    def test_password_is_created_once_and_stays_private(self):
+        with TemporaryDirectory() as directory:
+            password_file = Path(directory) / "password"
+            first = vnc_password(password_file, persistent=True)
+            self.assertRegex(first, r"^[A-Za-z0-9]{8}$")
+            self.assertEqual(password_file.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(vnc_password(password_file, persistent=True), first)
+            self.assertEqual(password_file.read_text(), first + "\n")
+
+    def test_rejects_symlink_or_insecure_password_file(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "password"
+            target = Path(directory) / "target"
+            target.write_text("unchanged\n")
+            path.symlink_to(target)
+            with self.assertRaises(OSError):
+                vnc_password(path, persistent=True)
+            self.assertEqual(target.read_text(), "unchanged\n")
+            path.unlink()
+            path.write_text("test1234\n")
+            path.chmod(0o644)
+            with self.assertRaisesRegex(RuntimeError, "0600"):
+                vnc_password(path, persistent=True)
+
+    def test_connection_link_uses_public_origin_when_configured(self):
+        self.assertEqual(novnc_url(None), "http://127.0.0.1:6080/vnc.html?autoconnect=1")
+        self.assertEqual(novnc_url("https://vnc.example"), "https://vnc.example/vnc.html?autoconnect=1")
+        with self.assertRaises(ValueError):
+            novnc_url("https://user:password@vnc.example")

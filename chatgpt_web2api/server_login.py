@@ -5,8 +5,10 @@ import json
 import os
 import secrets
 import signal
+import stat
 import string
 import sys
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -122,18 +124,60 @@ async def wait_for_xvnc(process):
     raise RuntimeError("TigerVNC exited before the display was ready")
 
 
-async def run_login(*, keep_browser=False):
+def novnc_url(origin):
+    origin = origin or f"http://127.0.0.1:{WEB_PORT}"
+    url = urlsplit(origin)
+    if (url.scheme not in {"http", "https"} or not url.hostname or url.username is not None
+            or url.path not in ("", "/") or url.query or url.fragment
+            or any(char.isspace() or not char.isprintable() for char in origin)):
+        raise ValueError("W2A_NOVNC_ORIGIN must be an HTTP(S) origin without credentials or a path")
+    return f"{url.scheme}://{url.netloc}/vnc.html?autoconnect=1"
+
+
+def vnc_password(path, *, persistent):
+    def generate():
+        return "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(8))
+
+    if not persistent:
+        password = generate()
+        path.write_text(password + "\n")
+        return password
+
+    if not path.exists():
+        # Publish a complete credential without replacing a password created
+        # by a previous invocation or another process.
+        with NamedTemporaryFile(mode="w", dir=path.parent, encoding="ascii") as pending:
+            pending.write(generate() + "\n")
+            pending.flush()
+            try:
+                os.link(pending.name, path)
+            except FileExistsError:
+                pass
+
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as saved:
+        info = os.fstat(saved.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise RuntimeError("noVNC password file must be owned by the runtime user with mode 0600")
+        password = saved.read(10)
+    if len(password) != 9 or not password.endswith(b"\n") or not password[:-1].isalnum():
+        raise RuntimeError("Invalid persisted noVNC password file")
+    return password[:-1].decode("ascii")
+
+
+async def run_login(*, keep_browser=False, persistent_password=False):
     profile = Path(os.environ["W2A_USER_DATA_DIR"])
     runtime_dir = Path(os.environ["RUNTIME_DIRECTORY"])
     password_file = runtime_dir / "password"
     profile.mkdir(mode=0o700, parents=True, exist_ok=True)
     debugger_file = profile / "DevToolsActivePort"
     debugger_file.unlink(missing_ok=True)
-    password = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(8))
-    password_file.write_text(password + "\n")
+    persistent = keep_browser or persistent_password
+    password = vnc_password(password_file, persistent=persistent)
 
     config = Config.load()
     web_host = os.getenv("W2A_LOGIN_WEB_HOST", "127.0.0.1")
+    connection_url = novnc_url(os.getenv("W2A_NOVNC_ORIGIN"))
     processes = []
     port = config.chrome.cdp_port if keep_browser else 0
     home = "https://chatgpt.com/?model=auto" if keep_browser else "https://chatgpt.com/"
@@ -159,6 +203,9 @@ async def run_login(*, keep_browser=False):
             "websockify", "--web=/usr/share/novnc", f"{web_host}:{WEB_PORT}",
             f"127.0.0.1:{VNC_PORT}",
         ))
+
+        print(f"noVNC: {connection_url}", flush=True)
+        print(f"noVNC password is available in {password_file}", flush=True)
 
         async with asyncio.timeout(None if keep_browser else LOGIN_TIMEOUT):
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as http:
@@ -204,7 +251,8 @@ async def run_login(*, keep_browser=False):
     finally:
         for process in reversed(processes):
             await stop_process(process)
-        password_file.unlink(missing_ok=True)
+        if not persistent:
+            password_file.unlink(missing_ok=True)
         for name in ("Xauthority", "vnc-auth"):
             (runtime_dir / name).unlink(missing_ok=True)
 

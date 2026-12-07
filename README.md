@@ -18,14 +18,14 @@ docker run --rm --network none --entrypoint python kestrel:local \
   -c 'import secrets; print("W2A_API_KEYS=" + secrets.token_hex(32))' > .env
 
 docker run -d --name kestrel --restart unless-stopped \
-  --shm-size=256m --env-file .env -e W2A_CHROME_NO_SANDBOX=1 \
-  -p 127.0.0.1:8080:8080 -p 127.0.0.1:6080:6080 \
+  --cpus=2 --memory=2g --shm-size=256m --env-file .env -e W2A_CHROME_NO_SANDBOX=1 \
+  -p 127.0.0.1:8080:8080 -p 6080:6080 \
   -v kestrel-data:/data kestrel:local
 ```
 
-Generate `.env` once for a fresh installation. Keep it private and reuse it across restarts. The named volume preserves the signed-in profile. The example runs Chromium without its own sandbox for compatibility with the standard Docker container profile. Keep the container unprivileged, keep both ports on loopback, and use an isolated host for the browser.
+Generate `.env` once for a fresh installation. Keep it private and reuse it across restarts. The named volume preserves the signed-in profile and the randomly generated noVNC password. The example runs Chromium without its own sandbox for compatibility with the standard Docker container profile. Run it unprivileged on an isolated host. Port 6080 serves password-protected noVNC over HTTP. Restrict it to trusted networks with your firewall. For Internet access, put it behind HTTPS and restrict direct access to port 6080.
 
-1. Open [noVNC](http://127.0.0.1:6080/vnc.html), select **Connect**, and enter the password from `docker exec kestrel cat /data/.login/password`.
+1. Run `docker logs kestrel` and open the [noVNC connection link](http://127.0.0.1:6080/vnc.html?autoconnect=1). Retrieve the password locally with `docker exec kestrel cat /data/.login/password`. The same password is reused after restarts and container replacement with the same volume.
 2. Sign in to ChatGPT in that browser and wait for the composer. Kestrel starts the API after sign-in.
 3. Check readiness and list the available model IDs. These checks do not submit a model request.
 
@@ -35,7 +35,19 @@ curl -fsS -H "Authorization: Bearer $API_KEY" http://127.0.0.1:8080/ready
 curl -fsS -H "Authorization: Bearer $API_KEY" http://127.0.0.1:8080/v1/models
 ```
 
-For a remote installation, keep those ports bound to the server's loopback and forward them with `ssh -N -L 8080:127.0.0.1:8080 -L 6080:127.0.0.1:6080 user@server`. Then use the same local URLs. `docker logs -f kestrel` shows startup progress.
+For a remote installation, open `http://SERVER_ADDRESS:6080/vnc.html?autoconnect=1` from your browser. To print that link at startup, add `-e W2A_NOVNC_ORIGIN=http://SERVER_ADDRESS:6080` to `docker run`. The API remains on loopback in the example.
+
+### Resource limits
+
+The quick start uses these starting limits for a single browser profile. Adjust them for the workload and host capacity.
+
+| Resource | Starting limit | Docker option |
+| --- | --- | --- |
+| CPU | 2 vCPUs | `--cpus=2` |
+| Container memory | 2 GiB | `--memory=2g` |
+| Chromium shared memory | 256 MiB | `--shm-size=256m` |
+
+Keep an explicit memory limit in pool mode so Kestrel can plan capacity from the container's cgroup budget. Set `W2A_NOVNC_ORIGIN` to the browser-facing address if you publish noVNC on a different host or port.
 
 ### Connect a client
 

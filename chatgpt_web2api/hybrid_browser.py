@@ -82,12 +82,12 @@ async def run():
     marker = Path(os.environ["RUNTIME_DIRECTORY"]) / "request-graphical"
     if marker.exists():
         marker.unlink()
-        await run_login(keep_browser=False)
+        await run_login(persistent_password=True)
     try:
         await headless()
     except LoginRequired:
         print("Open noVNC to sign in or complete verification manually.", flush=True)
-        await run_login(keep_browser=False)
+        await run_login(persistent_password=True)
         await headless()
 
 
