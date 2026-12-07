@@ -1,7 +1,7 @@
-# Kestrel Update 15.2.4 — JSON bridge and diagnostics
+# Kestrel Update 15.2.6 — JSON bridge and diagnostics
 
 The package remains 0.4.25. The authenticated metrics endpoint reports runtime
-revision 15.2.4 and json_bridge_enabled. The JSON bridge is an experimental
+revision 15.2.6 and json_bridge_enabled. The JSON bridge is an experimental
 text adapter, not native provider tool calling or guaranteed structured output.
 Use only with authorized browser access; use supported APIs for production.
 
@@ -109,9 +109,20 @@ The five-minute limit applies to arming, not retention.
 
 ## Reply format and draft recovery
 
+The JSON output contract appears before the caller history and again as a
+short trailing reminder. These are instructions inside the submitted text,
+not an actual provider-enforced response schema. For buffered JSON requests,
+prefer the correlated terminal text snapshot over intermediate DOM fragments.
 The JSON decoder accepts a single complete JSON code fence as well as a raw
-object. It still rejects arbitrary prose, concatenated objects, and invalid
-function calls. Reply shape diagnostics do not contain response text. A
+object, normalizes known standalone JSON labels, and removes only recognized
+exterior Unicode formatting controls. It does not change JSON string values. It still rejects arbitrary prose, concatenated objects, and invalid
+function calls. Reply shape diagnostics report bounded shape categories, prefix/suffix lengths
+and formatting flags, not response text. The final SSE payload is written
+after owned-worker cleanup and lease release; aiohttp finalizes EOF. Metrics
+separate model attempts from bridge_delivery_state and bridge_sse_done_written.
+A local write is not proof of client receipt. Plain text that fails the strict
+protocol after the single correction remains an error; no implicit downgrade
+or tool-call inference is enabled. A
 duplicate rejection retains the original error code, request ID and remaining
 cooldown; this does not authorize an automatic replay.
 
@@ -145,7 +156,7 @@ a live end-to-end OpenCode or model-output success rate.
 Run the offline regression, lab and Chromium fixture commands from
 [Update 15.1 notes](update15.md), substituting the new image tag. With the
 bridge marker disabled in the fixture runtime, the tests exercise both
-legacy and explicitly enabled JSON modes. Expected: 217 REST passes,
+legacy and explicitly enabled JSON modes. Expected: 223 REST passes,
 one skip, 32 lab passes, the 17 existing Chromium checks and the extended-draft fixture. Fixtures include 136 messages,
 function calls, invalid output, one same-chat repair, uncertain-send refusal,
 SSE failure, request correlation, capture limits, response-object replay, text content parts and explicit refusals. No live model calls

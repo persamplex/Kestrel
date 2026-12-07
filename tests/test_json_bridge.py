@@ -21,6 +21,27 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(wire["request"]["tools"],body["tools"])
         self.assertNotIn("max_completion_tokens",wire["request"])
         self.assertEqual(bridge.ignored(body),["max_completion_tokens","reasoning_effort","stream_options.include_usage"])
+    def test_contract_precedes_history_and_repeated_at_end(self):
+        wire=bridge.prompt(BODY,BODY["model"])
+        obj=json.loads(wire)
+        self.assertEqual(list(obj),["instruction","protocol","request","output_contract"])
+        self.assertTrue(obj["instruction"].startswith("OUTPUT FORMAT: "))
+        self.assertIn("ONE JSON object only",obj["output_contract"])
+        self.assertEqual(obj["request"]["messages"],BODY["messages"])
+
+    def test_persian_answer_with_exterior_format_artifacts(self):
+        content="سلام سام، چه ایجنت یا ورک‌فلویی می‌خوای با هم بسازیم؟"
+        answer=json.dumps({"content":content,"tool_calls":[]},ensure_ascii=False)
+        for text in (answer,"\ufeff"+answer+"\u200f","json\n"+answer,"JSON: "+answer,
+                     "ChatGPT said:\njson\n"+answer,"\u200e"+chr(96)*3+"json\n"+answer+"\n"+chr(96)*3):
+            msg,finish=bridge.parse_reply(text,BODY)
+            self.assertEqual(msg["content"],content)
+            self.assertEqual(finish,"stop")
+        for text in ("unrelated prose "+answer,answer+"\n"+answer,"json\n"+answer+"\nextra"):
+            with self.assertRaises(bridge.BridgeError):bridge.parse_reply(text,BODY)
+        self.assertEqual(bridge.reply_diagnostics("json\n"+answer)["shape"],"json_label")
+        self.assertNotIn(content,json.dumps(bridge.reply_diagnostics(answer),ensure_ascii=False))
+
     def test_function_and_constraints(self):
         msg,finish=bridge.parse_reply(CALL,BODY)
         self.assertEqual(finish,"tool_calls")
@@ -151,6 +172,10 @@ class BridgeHTTPTests(fixture.OwnedPoolTests):
             self.sent.append((d.target_id,d._current_conv_id,json.loads(text)))
             v=self.responses.pop(0)
             if isinstance(v,Exception):raise v
+            if isinstance(v,tuple):
+                yield StreamChunk(delta=v[0])
+                yield StreamChunk(delta="",finish_reason="stop",final_text=v[1])
+                return
             yield StreamChunk(delta=v[:len(v)//2])
             yield StreamChunk(delta=v[len(v)//2:])
             yield StreamChunk(delta="",finish_reason="stop")
@@ -193,6 +218,55 @@ class BridgeHTTPTests(fixture.OwnedPoolTests):
         self.assertEqual(rows[-1]["choices"][0]["finish_reason"],"stop")
         self.assertIn("data: [DONE]",raw)
         self.assertEqual(len(self.sent),1)
+
+    async def test_buffered_snapshot_overrides_display_fragments(self):
+        self.responses=[("irrelevant display labels",ANSWER)]
+        r=await self.bridge_post({**BODY,"stream":False})
+        self.assertEqual(r.status,200)
+        self.assertEqual((await r.json())["choices"][0]["message"]["content"],"fixture answer")
+        self.assertEqual(len(self.sent),1)
+        self.assertEqual(self.api._kestrel.samples[-1]["bridge_attempts"][0]["text_source"],"final_snapshot")
+
+    async def test_terminal_sse_written_after_owned_lease_released(self):
+        from aiohttp import web
+        self.responses=[ANSWER]
+        original=web.StreamResponse.write
+        observed=[]
+        async def write(response,data):
+            if b"data: [DONE]" in data:
+                pool=self.api._async_queue.pool
+                observed.append((len(pool.leased),len(self.sent)))
+            return await original(response,data)
+        with patch.object(web.StreamResponse,"write",write):
+            r=await self.bridge_post(BODY)
+            self.assertTrue(r.headers.get("X-Request-ID"))
+            raw=await r.text()
+        self.assertEqual(observed,[(0,1)])
+        self.assertIn("data: [DONE]",raw)
+        self.assertEqual(self.api._kestrel.samples[-1]["status"],"200")
+        self.assertEqual(self.api._kestrel.samples[-1]["bridge_delivery_state"],"written")
+        self.assertTrue(self.api._kestrel.samples[-1]["bridge_sse_done_written"])
+        self.assertEqual(self.api._successful_responses,1)
+
+    async def test_client_closes_after_done_without_duplicate_failure(self):
+        # Real local HTTP socket, production-style handler cancellation.
+        self.client.server.runner.server.handler_cancellation=True
+        self.responses=[ANSWER,ANSWER]
+        r=await self.bridge_post(BODY)
+        async with asyncio.timeout(2):
+            while True:
+                line=await r.content.readline()
+                if line==b"data: [DONE]\n":break
+                if not line:self.fail("missing terminal frame")
+        r.close()
+        async with asyncio.timeout(2):
+            while not self.api._kestrel.samples:await asyncio.sleep(.005)
+        self.assertEqual(self.api._kestrel.samples[-1]["status"],"200")
+        self.assertEqual(self.api._kestrel.samples[-1]["bridge_delivery_state"],"written")
+        self.assertEqual(self.api._failed_requests,{})
+        second=await self.bridge_post(BODY)
+        self.assertEqual(second.status,200)
+        self.assertIn("[DONE]",await second.text())
 
     async def test_bridge_stream_tool_calls(self):
         self.responses=[CALL]

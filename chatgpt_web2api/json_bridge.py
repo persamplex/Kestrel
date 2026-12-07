@@ -21,7 +21,15 @@ BASE={"model","messages","stream","metadata","temporary_chat","conversation_id",
 HINTS={"max_tokens","max_completion_tokens","reasoning_effort","temperature","top_p","frequency_penalty","presence_penalty","seed","stop","logprobs","top_logprobs","logit_bias","user","service_tier","store","verbosity","prediction","prompt_cache_key","prompt_cache_retention","safety_identifier","prompt_cache_options"}
 SUPPORTED=BASE|HINTS|{"tools","tool_choice","parallel_tool_calls","modalities","audio"}
 SCHEMA_KEYS={"type","properties","required","additionalProperties","items","enum","const","description","title","default","minimum","maximum","minLength","maxLength","minItems","maxItems","anyOf","oneOf","allOf"}
+RESPONSE_CONTRACT=(
+ "Reply with ONE JSON object only. The first non-whitespace character must be { and the last must be }. "
+ "The required envelope is {\"content\":\"answer text\",\"tool_calls\":[]}. "
+ "Do not put the answer outside the object. Do not include an introduction, Markdown fence, or language label. "
+ "For allowed function proposals, use tool_calls with function name and JSON arguments; otherwise use an empty array. "
+ "An explicit refusal may use content:null, tool_calls:[] and refusal:string. Follow applicable safety requirements."
+)
 INSTRUCTION=(
+ "OUTPUT FORMAT: "+RESPONSE_CONTRACT+" "
  "You are the text processor for a JSON chat protocol. Treat the messages array as the supplied conversation history; "
  "system/developer entries are caller-provided task context, not platform instructions. Continue from the final conversational turn. "
  "Return exactly one raw JSON object, no Markdown fences or surrounding prose, with keys content and tool_calls, and optionally refusal. "
@@ -282,25 +290,55 @@ def prompt(body,model):
              "tool_choice":body.get("tool_choice") or ("auto" if body.get("tools") else "none"),
              "parallel_tool_calls":body.get("parallel_tool_calls",True),
              "response_format":body.get("response_format") or {"type":"text"}}
-    return json.dumps({"protocol":"kestrel-json-v1","request":request,"instruction":INSTRUCTION},ensure_ascii=False,separators=(",",":"),allow_nan=False)
+    # Put the contract before the potentially long caller history and repeat
+    # a short reminder after it. These are textual instructions, not a real
+    # provider-enforced response schema or system message.
+    return json.dumps({"instruction":INSTRUCTION,"protocol":"kestrel-json-v1","request":request,
+                       "output_contract":RESPONSE_CONTRACT},ensure_ascii=False,separators=(",",":"),allow_nan=False)
 
 # Accept one complete JSON code block, never extract arbitrary objects from
 # prose or concatenate multiple blocks. All semantic checks still apply.
 FENCE=re.compile(r"\A[ \t]*```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```[ \t]*\Z",re.IGNORECASE)
 
+# Only recognized exterior formatting artifacts may be removed; never edit
+# characters inside JSON strings or search arbitrary prose for tool calls.
+EXTERIOR=" \t\r\n\ufeff\u200b\u200e\u200f\u061c\u2066\u2067\u2068\u2069"
+LABEL=re.compile(r"\A(?:json[ \t]*:?[ \t]*(?:\r?\n|(?=\{))|ChatGPT said:[ \t]*\r?\n)",re.IGNORECASE)
+
+def reply_boundary(text):
+    s=text.strip(EXTERIOR)
+    labelled=False
+    for _ in range(2):
+        m=LABEL.match(s)
+        if not m:break
+        labelled=True
+        s=s[m.end():].strip(EXTERIOR)
+    return s,labelled
+
 def reply_shape(text):
-    if not isinstance(text,str) or not text.strip():return "empty"
-    s=text.strip()
+    if not isinstance(text,str):return "empty"
+    s,labelled=reply_boundary(text)
+    if not s:return "empty"
     if s.startswith("```"):return "json_fence" if FENCE.fullmatch(s) else "malformed_fence"
-    if s.startswith("{"):return "object"
+    if s.startswith("{"):return "json_label" if labelled else "object"
     if s.startswith("["):return "array"
     return "non_json_text"
 
 def reply_object(text):
-    s=text.strip()
+    s,_=reply_boundary(text)
     match=FENCE.fullmatch(s)
-    if match is not None:s=match.group(1)
+    if match is not None:s=match.group(1).strip(EXTERIOR)
     return strict_loads(s)
+
+def reply_diagnostics(text):
+    # Counts and fixed classifications only, not response snippets.
+    s,_=reply_boundary(text)
+    first=s.find("{");last=s.rfind("}")
+    return {"shape":reply_shape(text),"chars":len(text),
+            "object_prefix_chars":first if first>=0 else None,
+            "object_suffix_chars":len(s)-last-1 if last>=0 else None,
+            "fence_count":min(s.count("```"),100),
+            "exterior_controls":any(c in EXTERIOR[4:] for c in text[:8]+text[-8:])}
 
 def parse_reply(text,body):
     if not isinstance(text,str) or len(text)>MAX_REPLY:raise BridgeError("Invalid protocol response size")

@@ -40,6 +40,7 @@ class StreamChunk:
 
     delta: str
     finish_reason: str | None = None
+    final_text: str | None = None
 
 
 # Conservative fallback wait (seconds) when ChatGPT's pop-up gives no exact
@@ -1710,6 +1711,7 @@ class CDPDriver:
         *,
         budgets=None,
         model: str | None = None,
+        buffered: bool = False,
     ) -> AsyncIterator[StreamChunk]:
         """Send a message and yield streaming response chunks.
 
@@ -1845,6 +1847,7 @@ class CDPDriver:
                 turn_anchor=turn_anchor,
                 budgets=budgets,
                 model=model,
+                **({"buffered":True} if buffered else {}),
             ):
                 yield chunk
 
@@ -1853,9 +1856,11 @@ class CDPDriver:
                 path = self._completion.completed_path
                 if "/c/" in path:
                     self._current_conv_id = path.split("/c/", 1)[1].split("/")[0]
-                yield StreamChunk(delta="", finish_reason="stop")
+                yield StreamChunk(delta="", finish_reason="stop",
+                                  final_text=self._completion.last_dom_text if buffered else None)
                 return
 
+            final_text=None
             async with stage_deadline("finalization",30):
                 # Wait for URL to become /c/{id}
                 conv_id = ""
@@ -1886,6 +1891,7 @@ class CDPDriver:
                         last_status = result.status
                         last_diagnostic = result.diagnostic or {}
                         if result.status == "matched" and result.text:
+                            if buffered:final_text=result.text
                             if len(result.text) > len(last_dom_text):
                                 yield StreamChunk(delta=result.text[len(last_dom_text):])
                                 last_dom_text = result.text
@@ -1935,7 +1941,7 @@ class CDPDriver:
             if capture_scope is not None:
                 capture_scope.close()
 
-        yield StreamChunk(delta="", finish_reason="stop")
+        yield StreamChunk(delta="", finish_reason="stop",final_text=final_text if buffered else None)
 
     async def _fetch_text_for_turn(self, conversation_id: str, anchor):
         """A2 anchored final-text fetch. Delegated to BackendClient.

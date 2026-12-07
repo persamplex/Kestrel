@@ -58,3 +58,19 @@ class DetectorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(chunks,["8 + 7 = 15."])
         driver._fetch_text_for_turn.assert_awaited_once_with("conv",anchor)
         self.assertEqual(detector.completed_path,"/c/conv")
+
+    async def test_buffered_rewrite_keeps_only_final_correlated_text(self):
+        from types import SimpleNamespace
+        driver=Driver([self.frame("json\\npartial"),self.frame("rendered","complete")])
+        anchor=SimpleNamespace(captured_user_message_id="current-message")
+        driver._get_live_conversation_id_best_effort=AsyncMock(return_value="fixture")
+        final=json.dumps({"content":"answer","tool_calls":[]})
+        driver._fetch_text_for_turn=AsyncMock(return_value=SimpleNamespace(status="matched",text=final))
+        detector=CompletionDetector(driver)
+        with patch("chatgpt_web2api.completion_detector.asyncio.sleep",new=AsyncMock()):
+            chunks=[c async for c in detector.stream_until_complete(initial_count=0,timeout=5,
+                turn_anchor=anchor,dom_baseline={"keys":["old"],"path":"/"},prompt="question",buffered=True)]
+        self.assertEqual(chunks,[])
+        self.assertEqual(detector.last_dom_text,final)
+        self.assertEqual(detector.completed_path,"/c/fixture")
+        driver._fetch_text_for_turn.assert_awaited_once_with("fixture",anchor)

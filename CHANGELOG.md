@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.25 — Update 15.2.5–15.2.6 (2026-12-07)
+
+- Put the JSON output contract before caller history and repeat the format reminder after it. Normalize recognized JSON language labels and exterior formatting controls without changing string contents or accepting arbitrary prose.
+- Preserve the concurrent buffered-final-text fix: prefer the correlated terminal text snapshot over intermediate rendered fragments; keep legacy delta streaming behavior separate.
+- Buffer the terminal SSE payload until the owned worker has returned and released its lease. Record delivery state separately from model completion; let aiohttp finish EOF. A successful local write is not a client receipt acknowledgment.
+- Preserve strict function-name, arguments, tool-choice and schema validation and the one-repair/no-replay guards. No plain-text fallback is enabled.
+- Add privacy-preserving reply-shape counts and tests for Persian text, final-snapshot reconciliation, lease release and early client closure after DONE.
+- Offline validation: 223 REST passes, one skip, 32 lab passes and the Chromium fixture suite. Live JSON compliance and OpenCode integration are not yet established.
+
 ## 0.4.25 — Update 15.2.3–15.2.4 (2026-12-06)
 
 - Accept one complete JSON code fence, preserve strict semantic validation, and report reply-shape categories without logging model text. Keep the one-repair limit and original failure code on duplicate rejection.

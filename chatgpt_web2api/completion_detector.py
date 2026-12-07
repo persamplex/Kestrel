@@ -292,6 +292,7 @@ class CompletionDetector:
         prompt="",
         budgets: DetectorBudgets | None = None,
         model: str | None = None,
+        buffered: bool = False,
     ) -> AsyncIterator[StreamChunk]:
         """Run Phase-1 (appear) + Phase-2 (stream) and yield delta chunks.
 
@@ -469,12 +470,22 @@ class CompletionDetector:
                         previous_state = state
                     current = snapshot["text"]
                     if current and current != emitted:
-                        if not current.startswith(emitted):
+                        if not current.startswith(emitted) and not buffered:
                             raise RuntimeError("Rendered answer changed after a delta was emitted")
                         self.last_dom_text = current
-                        yield StreamChunk(delta=current[len(emitted):])
+                        if buffered:
+                            from .kestrel import mark
+                            mark("first_content")
+                            mark("last_content",replace=True)
+                        else:yield StreamChunk(delta=current[len(emitted):])
                         emitted = current
                     if state == "complete" and current:
+                        if buffered and getattr(turn_anchor,"captured_user_message_id",None):
+                            conv=await d._get_live_conversation_id_best_effort()
+                            if conv:
+                                result=await d._fetch_text_for_turn(conv,turn_anchor)
+                                if result.status=="matched" and result.text:
+                                    self.last_dom_text=result.text
                         self.completed_path = snapshot["path"]
                         logger.info("Keyed turn complete, %d characters", len(current))
                         return
@@ -489,11 +500,15 @@ class CompletionDetector:
                         result = await d._fetch_text_for_turn(conv, turn_anchor)
                         logger.info("UUID-correlated response lookup: %s", result.status)
                         if result.status == "matched" and result.text:
-                            if not result.text.startswith(emitted):
+                            if not result.text.startswith(emitted) and not buffered:
                                 raise RuntimeError("Terminal text differs from the streamed prefix")
                             self.last_dom_text = result.text
                             self.completed_path = "/c/" + conv
-                            if result.text != emitted:
+                            if buffered:
+                                from .kestrel import mark
+                                mark("first_content")
+                                mark("last_content",replace=True)
+                            elif result.text != emitted:
                                 yield StreamChunk(delta=result.text[len(emitted):])
                             return
                     next_lookup = time.monotonic() + 3

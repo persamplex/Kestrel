@@ -664,6 +664,8 @@ class APIServer:
         from .json_bridge import BridgeError
         from .cdp_driver import SendReadinessError
         trace=active_trace.get() or {}
+        if trace.get("bridge_sse_done_written"):
+            return
         code=trace.get("bridge_stream_error",{}).get("error_code")
         if not code:
             code=("invalid_model_json" if isinstance(exc,BridgeError) else
@@ -825,7 +827,7 @@ class APIServer:
         from .json_bridge import BridgeError,MAX_REPLY
         backend_model="gpt-6.2-thinking" if model.endswith(("-medium","-high")) else "gpt-6.2"
         budgets=DetectorBudgets.from_config(self._config.chatgpt,backend_model)
-        source=self._driver.send_and_stream(text,timeout=timeout,budgets=budgets,model=backend_model)
+        source=self._driver.send_and_stream(text,timeout=timeout,budgets=budgets,model=backend_model,buffered=True)
         trace=active_trace.get()
         attempt={"kind":"repair" if repair else "initial","outcome":"incomplete","submission_state":"not_submitted"}
         started=time.monotonic()
@@ -833,7 +835,7 @@ class APIServer:
             trace.setdefault("bridge_attempts",[]).append(attempt)
             trace["_bridge_active_attempt"]=attempt
         audit_event("model_attempt_started",kind=attempt["kind"],input_chars=len(text))
-        chunks=[];size=0;terminal=False;oversized=False;completed=False
+        chunks=[];size=0;terminal=False;oversized=False;completed=False;final_text=None
         iterator=self._stream_keepalive(response,source) if response is not None else source
         try:
             async for chunk in iterator:
@@ -846,7 +848,13 @@ class APIServer:
                 if chunk.finish_reason:
                     if chunk.finish_reason!="stop":raise RuntimeError("Unexpected terminal reason")
                     terminal=True
+                    final_text=getattr(chunk,"final_text",None)
             completed=True
+            if isinstance(final_text,str):
+                size=len(final_text);oversized=size>MAX_REPLY
+                attempt["text_source"]="final_snapshot"
+                if not oversized:chunks=[final_text]
+            else:attempt["text_source"]="delta_fallback"
         finally:
             try:
                 await iterator.aclose()
@@ -900,7 +908,7 @@ class APIServer:
             return await self._bridge_collect(json.dumps(REPAIR,ensure_ascii=False,separators=(",",":")),model,timeout,response,repair=True)
 
     async def _bridge_response(self,request,model,text,timeout,body):
-        from .json_bridge import BridgeError,parse_reply,ignored,reply_shape
+        from .json_bridge import BridgeError,parse_reply,ignored,reply_shape,reply_diagnostics
         from .model_modes import public_conversation_id
         d=self._driver
         initial_document=await d._js_strict("performance.timeOrigin",timeout=3) if self._using_temporary else None
@@ -917,6 +925,7 @@ class APIServer:
         include_usage=(body.get("stream_options") or {}).get("include_usage") is True
         if body.get("stream",False):
             await self._check_circuit_or_recover()
+            if trace is not None:headers["X-Request-ID"]=trace["id"]
             response=web.StreamResponse(headers={**headers,"Cache-Control":"no-cache","X-Accel-Buffering":"no"})
             response.content_type="text/event-stream"
             await response.prepare(request)
@@ -930,7 +939,7 @@ class APIServer:
             trace=active_trace.get()
             shape=reply_shape(raw)
             if trace is not None:trace["bridge_initial_reply_shape"]=shape
-            audit_event("reply_shape",attempt="initial",shape=shape,chars=len(raw))
+            audit_event("reply_shape",attempt="initial",**reply_diagnostics(raw))
             try:
                 message,finish=parse_reply(raw,body)
             except BridgeError as exc:
@@ -943,7 +952,7 @@ class APIServer:
                     raw=await self._bridge_repair(identity,model,timeout,response)
                     shape=reply_shape(raw)
                     if trace is not None:trace["bridge_repair_reply_shape"]=shape
-                    audit_event("reply_shape",attempt="repair",shape=shape,chars=len(raw))
+                    audit_event("reply_shape",attempt="repair",**reply_diagnostics(raw))
                     message,finish=parse_reply(raw,body)
                 except BridgeError as repair_error:
                     if trace is not None:trace["bridge_failure_reason"]=repair_error.reason
@@ -958,19 +967,22 @@ class APIServer:
             conv_id=public_conversation_id(model,d._current_conv_id)
             extra={"conversation_id":conv_id} if conv_id is not None else {}
             if response is not None:
-                await self._send_sse(response,chunk({"role":"assistant","content":""}))
+                frames=[chunk({"role":"assistant","content":""})]
                 if message["content"] is not None:
-                    # Emit validated content only. This is buffered SSE, not token-by-token upstream streaming.
-                    await self._send_sse(response,chunk({"content":message["content"]}))
+                    frames.append(chunk({"content":message["content"]}))
                 if message.get("refusal") is not None:
-                    await self._send_sse(response,chunk({"refusal":message["refusal"]}))
+                    frames.append(chunk({"refusal":message["refusal"]}))
                 if message.get("tool_calls"):
                     calls=[{"index":i,**call} for i,call in enumerate(message["tool_calls"])]
-                    await self._send_sse(response,chunk({"tool_calls":calls}))
-                await self._send_sse(response,chunk({},finish,**extra))
-                async with stage_deadline("stream_write",10):
-                    await response.write(b"data: [DONE]\n\n")
-                    await response.write_eof()
+                    frames.append(chunk({"tool_calls":calls}))
+                frames.append(chunk({},finish,**extra))
+                # Do not expose DONE while this worker still holds the owned
+                # lease. Client closure can otherwise cancel the dispatcher
+                # after a perfectly valid answer was generated.
+                response["bridge_pending_sse"]=b"".join(
+                    ("data: "+json.dumps(frame,ensure_ascii=True)+"\n\n").encode() for frame in frames
+                )+b"data: [DONE]\n\n"
+                if trace is not None:trace["bridge_delivery_state"]="buffered"
             else:
                 message={"refusal":None,"annotations":[],**message}
                 response=web.json_response({"id":cid,"object":"chat.completion","created":created,"model":model,
@@ -998,8 +1010,8 @@ class APIServer:
                 trace["bridge_stream_error"]=error_fields(error)
             if error.status>=500 and not isinstance(exc,BridgeError):
                 payload["error"]["message"]="Browser response could not be completed; do not automatically resubmit"
-            await self._send_sse(response,payload)
-            async with stage_deadline("stream_write",10):await response.write_eof()
+            response["bridge_pending_sse"]=("data: "+json.dumps(payload,ensure_ascii=True)+"\n\n").encode()
+            if trace is not None:trace["bridge_delivery_state"]="buffered_error"
             return response
 
     async def _full_response(
