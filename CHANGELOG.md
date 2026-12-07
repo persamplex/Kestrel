@@ -1,5 +1,13 @@
 # Changelog
 
+## Current source
+
+- Route Chat Completions and the supported Responses subset through the same authenticated browser pipeline. Translate client-executed function calls and results in both directions.
+- Use ordinary browser text for unstructured requests with tools disabled. Validate structured responses and tool calls before delivery, including JSON in recognized complete wrappers.
+- Match complete normalized history and the previous assistant reply to continue a verified conversation. Protect eligible idle tabs for 300 seconds.
+- Correlate browser input, submission, response extraction, parser offsets and SSE delivery by request ID. Add an explicitly armed one-shot private failure capture.
+- Build the default runtime from the root Dockerfile and document local sign-in, readiness, integration and troubleshooting in the README.
+
 ## 0.4.25 — Update 15.2.5–15.2.6 (2026-12-07)
 
 - Put the JSON output contract before caller history and repeat the format reminder after it. Normalize recognized JSON language labels and exterior formatting controls without changing string contents or accepting arbitrary prose.

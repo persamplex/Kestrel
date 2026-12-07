@@ -43,7 +43,7 @@ def _audit_response(response):
 
 def _api_route(request):
     path=request.path
-    if path in {"/v1/chat/completions","/chat/completions","/v1/conversations/prepare",
+    if path in {"/v1/chat/completions","/chat/completions","/v1/responses","/v1/conversations/prepare",
                 "/v1/models","/v1/projects","/metrics","/health","/ready","/live","/"}:
         return path
     if path.startswith("/v1/models/"):return "/v1/models/{model}"
@@ -179,7 +179,7 @@ class Runtime:
     @web.middleware
     async def middleware(self, request, handler):
         route=_api_route(request)
-        if request.method != "POST" or route not in ("/v1/chat/completions","/chat/completions"):
+        if request.method != "POST" or route not in ("/v1/chat/completions","/chat/completions","/v1/responses"):
             if route is None:return await handler(request)
             started=time.monotonic()
             response=await handler(request)
@@ -227,7 +227,8 @@ class Runtime:
                     audit_event("delivery",outcome="failed")
                     raise
                 trace["bridge_delivery_state"]="error_written" if response.get("send_failed",False) else "written"
-                if not response.get("send_failed",False):trace["bridge_sse_done_written"]=True
+                if not response.get("send_failed",False) and not response.get("bridge_responses_sse"):
+                    trace["bridge_sse_done_written"]=True
                 audit_event("delivery",outcome=trace["bridge_delivery_state"])
             status = "stream_error" if response.get("send_failed", False) else str(response.status)
             if not response.prepared:

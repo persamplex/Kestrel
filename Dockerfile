@@ -1,10 +1,11 @@
 FROM debian:trixie-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates chromium novnc python3 python3-venv tini websockify x11vnc xauth xvfb \
+    ca-certificates chromium novnc python3 python3-venv tini \
+    tigervnc-standalone-server tigervnc-tools websockify x11vnc xauth xvfb \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --uid 10001 --create-home --home-dir /data web2api
-RUN apt-get update && apt-get install -y --no-install-recommends tigervnc-standalone-server tigervnc-tools && rm -rf /var/lib/apt/lists/*
+    && useradd --uid 10001 --create-home --home-dir /data web2api \
+    && chmod 0700 /data
 
 ENV PATH="/opt/web2api/bin:$PATH" \
     HOME=/data \
@@ -13,6 +14,8 @@ ENV PATH="/opt/web2api/bin:$PATH" \
     W2A_REQUIRE_API_KEY=1 \
     W2A_LOGIN_WEB_HOST=0.0.0.0 \
     W2A_LOGIN_XVNC=1 \
+    KESTREL_JSON_BRIDGE=1 \
+    KESTREL_ASYNC_DRIVER_QUEUE=pool \
     PYTHONUNBUFFERED=1 \
     NO_PROXY=127.0.0.1,localhost
 

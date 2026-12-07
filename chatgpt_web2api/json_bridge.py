@@ -66,6 +66,8 @@ class BridgeError(RuntimeError):
             "Function arguments must be a JSON object":"function_arguments",
             "Missing assistant content":"missing_content",
             "Expected JSON object content":"response_format",
+            "Invalid structured content JSON":"response_format",
+            "Invalid function arguments JSON":"function_arguments",
         }.get(message,"repair_guard" if message.startswith(("Repair ","Temporary repair ")) else "protocol_error")
 
 def enabled():
@@ -283,17 +285,39 @@ def ignored(body):
         if opts.get("include_obfuscation") is True:keys.append("stream_options.include_obfuscation")
     return keys
 
-def prompt(body,model):
+def uses_plain_text(body):
+    response_format = body.get("response_format") or {"type": "text"}
+    tool_choice = body.get("tool_choice")
+    tools_disabled = tool_choice == "none" or (not body.get("tools") and tool_choice in (None, "auto"))
+    return response_format["type"] == "text" and tools_disabled
+
+
+def prompt(body,model,*,continuation=False,previous_tool_calls=None):
     # Forward only protocol data, never Authorization, routing IDs or arbitrary metadata.
     messages,_=normalize_messages(body["messages"])
-    request={"model":model,"messages":messages,"tools":body.get("tools") or [],
+    context = ("The earlier turns are already in this browser conversation. "
+               "The messages supplied here are only the new turns. " if continuation else "")
+    history = {"model": model, "messages": messages}
+    if previous_tool_calls:
+        history["previous_tool_calls"] = previous_tool_calls
+        context += "Match tool results to the client-visible IDs in previous_tool_calls. "
+    if uses_plain_text(body):
+        return json.dumps({
+            "protocol": "kestrel-text-v1",
+            "request": history,
+            "instruction": (
+                context + "Continue the supplied conversation. Reply directly in natural text. "
+                "Do not wrap the answer in a protocol envelope or propose tool calls."
+            ),
+        }, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    request={**history,"tools":body.get("tools") or [],
              "tool_choice":body.get("tool_choice") or ("auto" if body.get("tools") else "none"),
              "parallel_tool_calls":body.get("parallel_tool_calls",True),
              "response_format":body.get("response_format") or {"type":"text"}}
     # Put the contract before the potentially long caller history and repeat
     # a short reminder after it. These are textual instructions, not a real
     # provider-enforced response schema or system message.
-    return json.dumps({"instruction":INSTRUCTION,"protocol":"kestrel-json-v1","request":request,
+    return json.dumps({"instruction":context+INSTRUCTION,"protocol":"kestrel-json-v1","request":request,
                        "output_contract":RESPONSE_CONTRACT},ensure_ascii=False,separators=(",",":"),allow_nan=False)
 
 # Accept one complete JSON code block, never extract arbitrary objects from
@@ -304,6 +328,13 @@ FENCE=re.compile(r"\A[ \t]*```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```[ \t]*
 # characters inside JSON strings or search arbitrary prose for tool calls.
 EXTERIOR=" \t\r\n\ufeff\u200b\u200e\u200f\u061c\u2066\u2067\u2068\u2069"
 LABEL=re.compile(r"\A(?:json[ \t]*:?[ \t]*(?:\r?\n|(?=\{))|ChatGPT said:[ \t]*\r?\n)",re.IGNORECASE)
+
+# A single matching pair can surround the entire protocol envelope.
+# Never interpret attributes, markup entities, or arbitrary tagged sections.
+ENVELOPE_TAG = re.compile(
+    r"<(?P<tag>answer|output|result|response|json|escape)>(?P<body>.*)</(?P=tag)>",
+    re.IGNORECASE | re.DOTALL,
+)
 
 def reply_boundary(text):
     s=text.strip(EXTERIOR)
@@ -320,15 +351,39 @@ def reply_shape(text):
     s,labelled=reply_boundary(text)
     if not s:return "empty"
     if s.startswith("```"):return "json_fence" if FENCE.fullmatch(s) else "malformed_fence"
+    if ENVELOPE_TAG.fullmatch(s):
+        return "tagged_json"
     if s.startswith("{"):return "json_label" if labelled else "object"
     if s.startswith("["):return "array"
     return "non_json_text"
 
 def reply_object(text):
     s,_=reply_boundary(text)
-    match=FENCE.fullmatch(s)
-    if match is not None:s=match.group(1).strip(EXTERIOR)
+    fence = FENCE.fullmatch(s)
+    if fence is not None:
+        s = fence.group(1).strip(EXTERIOR)
+    else:
+        wrapper = ENVELOPE_TAG.fullmatch(s)
+        if wrapper is not None:
+            s = wrapper.group("body").strip(EXTERIOR)
     return strict_loads(s)
+
+def boundary_pattern(value):
+    """Expose common framing punctuation while masking all letters and digits."""
+    import unicodedata
+    markers = "<>/{}[]()&;`'\"~:|="
+    return "".join(char if char in markers else
+                   {" ": "space", "\r": "cr", "\n": "lf", "\t": "tab"}.get(
+                       char, unicodedata.category(char)) + " " for char in value).strip()
+
+
+def parse_error_diagnostics(error):
+    cause = error.__cause__
+    if isinstance(cause, json.JSONDecodeError):
+        return {"json_error_offset": cause.pos, "json_error_line": cause.lineno,
+                "json_error_column": cause.colno}
+    return {}
+
 
 def reply_diagnostics(text):
     # Counts and fixed classifications only, not response snippets.
@@ -337,6 +392,8 @@ def reply_diagnostics(text):
     return {"shape":reply_shape(text),"chars":len(text),
             "object_prefix_chars":first if first>=0 else None,
             "object_suffix_chars":len(s)-last-1 if last>=0 else None,
+            "prefix_pattern": boundary_pattern(s[:min(first, 24)]) if first > 0 else None,
+            "suffix_pattern": boundary_pattern(s[max(last + 1, len(s) - 24):]) if last >= 0 else None,
             "fence_count":min(s.count("```"),100),
             "exterior_controls":any(c in EXTERIOR[4:] for c in text[:8]+text[-8:])}
 
@@ -366,7 +423,10 @@ def parse_reply(text,body):
             if not valid_name(name) or name not in defs or (isinstance(choice,dict) and name!=choice_name(choice)):
                 raise BridgeError("Undeclared or disallowed function")
             args=f.get("arguments")
-            obj=strict_loads(args) if isinstance(args,str) else args
+            try:
+                obj = strict_loads(args) if isinstance(args, str) else args
+            except (ValueError, RecursionError) as exc:
+                raise BridgeError("Invalid function arguments JSON") from exc
             if not isinstance(obj,dict):raise BridgeError("Function arguments must be a JSON object")
             definition=defs[name]
             schema=definition.get("parameters")
@@ -380,7 +440,10 @@ def parse_reply(text,body):
             if not isinstance(content,str):raise BridgeError("Missing assistant content")
             fmt=body.get("response_format") or {"type":"text"}
             if fmt["type"] in ("json_object","json_schema"):
-                value=strict_loads(content)
+                try:
+                    value = strict_loads(content)
+                except (ValueError, RecursionError) as exc:
+                    raise BridgeError("Invalid structured content JSON") from exc
                 if fmt["type"]=="json_object" and not isinstance(value,dict):raise BridgeError("Expected JSON object content")
                 if fmt["type"]=="json_schema":check_schema(value,fmt["json_schema"]["schema"])
         message={"role":"assistant","content":content}
@@ -389,10 +452,10 @@ def parse_reply(text,body):
     except BridgeError:raise
     except (ValueError,TypeError,KeyError,RecursionError) as exc:raise BridgeError("Invalid JSON protocol response") from exc
 
-def capture_once(body,trace_id):
+def capture_once(body,trace_id,*,failure=False):
     """Optional one-shot capture of parsed JSON (not byte-exact HTTP); private file only."""
     if not isinstance(trace_id,str) or not re.fullmatch(r"[a-f0-9]{32}",trace_id):return
-    arm=CAPTURE/"capture-next"
+    arm=CAPTURE/("capture-next-failure" if failure else "capture-next")
     try:
         st=CAPTURE.lstat()
         if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o077:return
@@ -400,7 +463,7 @@ def capture_once(body,trace_id):
         marker=arm.lstat()
         if not stat.S_ISREG(marker.st_mode) or marker.st_uid!=os.geteuid() or marker.st_mode&0o077:return
         arm.unlink()
-        if time.time()-marker.st_mtime>300:
+        if time.time()-marker.st_mtime>(1800 if failure else 300):
             logger.info("API private capture expired request_id=%s",trace_id)
             return
     except OSError:return

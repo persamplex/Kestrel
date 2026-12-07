@@ -51,6 +51,26 @@ class ProtocolTests(unittest.TestCase):
                           (CALL.replace('q\\\"','other\\\"'),BODY),
                           (ANSWER,{**BODY,"tool_choice":"required"})):
             with self.assertRaises(bridge.BridgeError):bridge.parse_reply(text,body)
+    def test_exact_tagged_json_preserves_tool_validation(self):
+        for tag in ("answer", "output", "result", "response", "json", "escape"):
+            text = f"<{tag}>{ANSWER}</{tag}>"
+            self.assertEqual(bridge.reply_shape(text), "tagged_json")
+            self.assertEqual(bridge.parse_reply(text, BODY)[0]["content"], "fixture answer")
+        self.assertEqual(bridge.parse_reply(f"<output>{CALL}</output>", BODY)[1], "tool_calls")
+        for text in (
+            f"<output>{CALL.replace('lookup', 'unlisted')}</output>",
+            f"<answer>{ANSWER}</output>",
+            f"prefix <answer>{ANSWER}</answer>",
+            f'<answer id="extra">{ANSWER}</answer>',
+            f"<unknown>{ANSWER}</unknown>",
+            f"<output>{ANSWER}{ANSWER}</output>",
+            f"<answer>{ANSWER}</answer><answer>{ANSWER}</answer>",
+            f"<answer><output>{ANSWER}</output></answer>",
+            '<answer>{"content":"one","content":"two"}</answer>',
+        ):
+            with self.subTest(text=text), self.assertRaises(bridge.BridgeError):
+                bridge.parse_reply(text, BODY)
+
     def test_invalid_response(self):
         for text in ("not json","{}","[]","{\"content\":\"a\",\"content\":\"b\",\"tool_calls\":[]}","{\"content\":null,\"tool_calls\":[]}"):
             with self.assertRaises(bridge.BridgeError):bridge.parse_reply(text,BODY)
@@ -185,6 +205,89 @@ class BridgeHTTPTests(fixture.OwnedPoolTests):
         p=patch.object(fixture.FixtureDriver,"_ws",object(),create=True);p.start();self.addCleanup(p.stop)
     async def bridge_post(self,body):
         return await self.client.post("/v1/chat/completions",json=body,headers={"Authorization":"Bearer fixture-key"})
+    async def responses_post(self, payload):
+        return await self.client.post("/v1/responses", json={"model": BODY["model"], **payload},
+                                      headers={"Authorization": "Bearer fixture-key"})
+
+    async def test_responses_tagged_reply_needs_no_repair(self):
+        self.responses = [f"<escape>{ANSWER}</escape>"]
+        tool = {"type": "function", **BODY["tools"][0]["function"]}
+        response = await self.responses_post({"input": "test", "tools": [tool], "stream": True})
+        raw = await response.text()
+        self.assertIn("event: response.completed", raw)
+        self.assertNotIn("event: error", raw)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.api._kestrel.samples[-1]["bridge_initial_reply_shape"], "tagged_json")
+
+    async def test_private_failure_capture_correlates_responses_request_and_replies(self):
+        tool = {"type": "function", **BODY["tools"][0]["function"]}
+        payload = {"input": "fixture secret prompt", "stream": True, "tools": [tool]}
+        self.responses = ["fixture output", "fixture repair"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "capture-next-failure").touch(mode=0o600)
+            with patch.object(bridge, "CAPTURE", path), self.assertLogs("chatgpt_web2api", level="INFO") as logs:
+                response = await self.responses_post(payload)
+                self.assertIn("event: error", await response.text())
+            capture = path / ("request-" + response.headers["X-Request-ID"] + ".json")
+            record = json.loads(capture.read_text())
+            self.assertEqual(capture.stat().st_mode & 0o777, 0o600)
+            self.assertFalse((path / "capture-next-failure").exists())
+            self.assertEqual(record["request"]["input"], payload["input"])
+            self.assertIn(payload["input"], record["browser_input"])
+            self.assertEqual(record["initial_reply"], "fixture output")
+            self.assertEqual(record["repair_reply"], "fixture repair")
+            self.assertEqual(record["browser_attempts"][0]["delta_chars"], len("fixture output"))
+            public = "\n".join(logs.output)
+            self.assertIn("event=browser_input", public)
+            self.assertIn("event=browser_navigation", public)
+            for raw in (payload["input"], "fixture output", "fixture repair", "fixture-key"):
+                self.assertNotIn(raw, public)
+
+    async def test_responses_plain_text_and_stream_error(self):
+        self.responses = ["سلام"]
+        response = await self.responses_post({"input": "درود"})
+        data = await response.json()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(data["object"], "response")
+        self.assertEqual(data["output"][0]["content"][0]["text"], "سلام")
+        self.assertIsNone(data["usage"])
+        self.responses = ["not a protocol response", "still invalid"]
+        tool = {"type": "function", **BODY["tools"][0]["function"]}
+        error = await self.responses_post({"input": "test", "stream": True, "tools": [tool]})
+        raw = await error.text()
+        self.assertIn("event: error", raw)
+        self.assertNotIn("response.completed", raw)
+
+    async def test_responses_tool_stream_and_followup(self):
+        self.responses = [CALL, ANSWER]
+        tool = {"type": "function", **BODY["tools"][0]["function"]}
+        response = await self.responses_post({"input": "lookup", "stream": True, "tools": [tool]})
+        events = [json.loads(line[6:]) for line in (await response.text()).splitlines()
+                  if line.startswith("data: ")]
+        self.assertEqual(events[0]["type"], "response.created")
+        self.assertEqual(events[-1]["type"], "response.completed")
+        self.assertTrue(any(event["type"] == "response.function_call_arguments.delta" for event in events))
+        call = events[-1]["response"]["output"][0]
+        self.assertEqual(call["type"], "function_call")
+        self.assertEqual(json.loads(call["arguments"]), {"q": "fixture"})
+        continuation = {"type": "function_call_output", "call_id": call["call_id"], "output": "result"}
+        next_response = await self.responses_post({
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "lookup"}]},
+                      call, continuation], "tools": [tool]})
+        self.assertEqual(next_response.status, 200)
+        self.assertEqual(self.sent[0][:2], self.sent[-1][:2])
+        self.assertEqual(self.sent[-1][2]["request"]["messages"], [
+            {"role": "tool", "content": "result", "tool_call_id": call["call_id"]}])
+
+    async def test_responses_rejects_unsupported_input_before_sending(self):
+        for payload in ({"input": "hello", "previous_response_id": "resp_missing"},
+                        {"input": "hello", "tools": [{"type": "web_search"}]},
+                        {"input": [{"role": "user", "content": [{"type": "input_image"}]}]}):
+            response = await self.responses_post(payload)
+            self.assertEqual(response.status, 400)
+        self.assertEqual(self.sent, [])
+
     async def test_bridge_nonstream(self):
         self.responses=[ANSWER]
         r=await self.bridge_post({**BODY,"stream":False})
@@ -206,7 +309,54 @@ class BridgeHTTPTests(fixture.OwnedPoolTests):
         self.assertEqual(second.status,200)
         self.assertIn("messages[4].annotations",second.headers["X-Kestrel-Ignored-Message-Fields"])
         self.assertIn("messages[4].reasoning_content",self.api._kestrel.samples[-1]["bridge_ignored_message_fields"])
-        self.assertNotIn("reasoning_content",self.sent[-1][2]["request"]["messages"][4])
+        self.assertEqual(self.sent[0][:2], self.sent[-1][:2])
+        self.assertEqual(self.sent[-1][2]["request"]["messages"], [history[-1]])
+        self.assertEqual((await second.json())["conversation_id"], result["conversation_id"])
+
+    async def test_plain_text_continues_and_protects_tab_for_five_minutes(self):
+        greeting = "سلام، خوبم!"
+        self.responses = [greeting, "بله"]
+        body = {"model": BODY["model"], "messages": [{"role": "user", "content": "سلام"}]}
+        first = await self.bridge_post(body)
+        result = await first.json()
+        self.assertEqual(result["choices"][0]["message"]["content"], greeting)
+        cid_key = "conversation:" + result["conversation_id"]
+        queue = self.api._async_queue
+        slot = next(slot for slot, owner in queue.pool.owners.items() if owner == cid_key)
+        with patch.object(queue.pool, "clock", return_value=queue.pool.last_used[slot] + 299):
+            self.assertIn(cid_key, queue.protected_sessions())
+        with patch.object(queue.pool, "clock", return_value=queue.pool.last_used[slot] + 300):
+            self.assertNotIn(cid_key, queue.protected_sessions())
+        followup = {"role": "user", "content": "حاضری؟"}
+        messages = [*body["messages"], result["choices"][0]["message"], followup]
+        second = await self.bridge_post({**body, "messages": messages, "stream": True})
+        self.assertIn("data: [DONE]", await second.text())
+        self.assertEqual(self.sent[0][:2], self.sent[-1][:2])
+        self.assertEqual(self.sent[-1][2]["request"]["messages"], [followup])
+
+    async def test_history_edit_uses_full_history_in_new_conversation(self):
+        self.responses = [ANSWER, ANSWER]
+        first = await self.bridge_post({**BODY, "stream": False})
+        result = await first.json()
+        messages = [dict(message) for message in BODY["messages"]]
+        messages[1]["content"] = "edited"
+        messages += [result["choices"][0]["message"], {"role": "user", "content": "next"}]
+        second = await self.bridge_post({**BODY, "messages": messages, "stream": False})
+        self.assertEqual(second.status, 200)
+        self.assertNotEqual((await second.json())["conversation_id"], result["conversation_id"])
+        self.assertEqual(len(self.sent[-1][2]["request"]["messages"]), len(messages))
+
+    async def test_tool_result_continues_verified_history(self):
+        self.responses = [CALL, ANSWER]
+        first = await self.bridge_post({**BODY, "stream": False})
+        result = await first.json()
+        assistant = result["choices"][0]["message"]
+        tool = {"role": "tool", "content": "done", "tool_call_id": assistant["tool_calls"][0]["id"]}
+        second = await self.bridge_post({**BODY, "messages": [*BODY["messages"], assistant, tool]})
+        self.assertIn("data: [DONE]", await second.text())
+        self.assertEqual(self.sent[0][:2], self.sent[-1][:2])
+        self.assertEqual(self.sent[-1][2]["request"]["messages"], [tool])
+        self.assertEqual(self.sent[-1][2]["request"]["previous_tool_calls"], assistant["tool_calls"])
 
     async def test_bridge_refusal_stream(self):
         self.responses=[json.dumps({"content":None,"tool_calls":[],"refusal":"fixture refusal"})]

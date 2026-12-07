@@ -649,7 +649,7 @@ class RestOwnedPool:
             adaptive=True,cpu_ratio=self.cpu_ratio,profile_resources=resources,
             submission_busy=lambda: bool(getattr(self.browser.foreground,"request_leases",0)),
             maintenance_allowed=lambda: not self.guard.auth_blocked and not self.guard.remaining() and self.outer._breakers.first_open() is None,
-            protected_sessions=lambda: set(self.engine.active)|{job.session for job in self.engine.pending},
+            protected_sessions=self.protected_sessions,
         )
         self.pool_acquire_seconds = 20
         self.engine = Dispatcher(
@@ -660,6 +660,9 @@ class RestOwnedPool:
         self.runtime.dispatcher_status = self.status
         self.runtime.execution_mode = "async-owned-tab-pool"
         self.runtime.browser_workers = self.sizing["workers"]
+        from .conversation_affinity import ConversationHistory
+        self.history = ConversationHistory()
+        self.history_matches = 0
         self.affinity_bindings = 0
         self.affinity_reuses = 0
         self.affinity_failures = 0
@@ -814,6 +817,7 @@ class RestOwnedPool:
             "foreground_activations": self.browser.foreground.activations,
             "foreground_focus_reuses": self.browser.foreground.focus_reuses,
             "foreground_failures": self.browser.foreground.failures,
+            "history_matches": self.history_matches,
             "affinity_bindings": self.affinity_bindings,
             "affinity_reuses": self.affinity_reuses,
             "affinity_failures": self.affinity_failures,
@@ -854,6 +858,16 @@ class RestOwnedPool:
         state=self.status()
         return {"ready":self.is_ready(),**state,
                 "capacity_degraded":bool(state["capacity_degraded"] or state["quarantine_exhausted"])}
+
+    def protected_sessions(self):
+        from .json_bridge import enabled
+        protected = set(self.engine.active) | {job.session for job in self.engine.pending}
+        if enabled():
+            now = self.pool.clock()
+            protected.update(key for slot, key in self.pool.owners.items()
+                             if key.startswith("conversation:")
+                             and now < self.pool.last_used.get(slot, now) + self.pool.idle_seconds)
+        return protected
 
     @staticmethod
     def session_key(body):
@@ -1006,11 +1020,27 @@ class RestOwnedPool:
             return error
         try:
             from . import json_bridge
-            body = await request.json(loads=json_bridge.strict_loads) if json_bridge.enabled() else await request.json()
+            from .responses_adapter import load_chat
+            body = await load_chat(request)
             from .api_contract import validate_chat
             if (error := validate_chat(body)) is not None:
                 return error
             key = self.session_key(body)
+            scope = match = None
+            authorization = request.headers.get("Authorization")
+            if json_bridge.enabled() and authorization and not key.startswith("conversation:"):
+                from .model_modes import resolve_mode
+                model, temporary, _ = resolve_mode(
+                    body.get("model", self.outer._config.chatgpt.default_model),
+                    body.get("temporary_chat", self.outer._temporary_default))
+                project = (body.get("project_id") or body.get("gizmo_id")
+                           or (body.get("metadata") or {}).get("project_id")
+                           or self.outer._config.chatgpt.default_project_id)
+                if not temporary and not project:
+                    scope = (authorization, model)
+                    match = self.history.match(scope, body["messages"])
+                    if match:
+                        key = "conversation:" + match[0]
         except (ValueError, TypeError, RecursionError):
             from .kestrel import audit_event
             audit_event("validation",outcome="invalid_json_or_identifier")
@@ -1035,8 +1065,18 @@ class RestOwnedPool:
                     mark("pool_acquire_end")
                     if (error := self.guard_response()) is not None:
                         return error
+                    if match:
+                        if self.history.match(scope, body["messages"]) != match:
+                            return self.error(409, "conversation_history_advanced",
+                                              "Conversation advanced while queued; message not submitted")
+                        request["kestrel_history_match"] = match
+                        self.history_matches += 1
                     before = worker._successful_responses
-                    response = await worker._handle_chat(request)
+                    try:
+                        response = await worker._handle_chat(request)
+                    finally:
+                        if key.startswith("conversation:"):
+                            self.history.forget(key.removeprefix("conversation:"))
                     if worker._successful_responses > before:
                         self.outer._successful_responses += worker._successful_responses - before
                         self.outer._last_successful_send_at = worker._last_successful_send_at
@@ -1059,6 +1099,9 @@ class RestOwnedPool:
                                     raise RuntimeError("Conversation affinity route mismatch")
                                 if not await self.pool.rebind(slot, key, target_key):
                                     raise RuntimeError("Conversation affinity owner conflict")
+                                reply = response.pop("kestrel_history_reply", None)
+                                if scope is not None and reply is not None:
+                                    self.history.remember(scope, body["messages"], reply, cid.lower())
                                 if key != target_key:
                                     self.affinity_bindings += 1
                                 elif had_owner:

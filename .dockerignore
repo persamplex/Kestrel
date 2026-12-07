@@ -12,3 +12,8 @@ lifecycle-lab
 
 # Local runtime secret
 runtime.env
+
+config.json
+cookies.json
+chrome-profile/
+.api-capture/
