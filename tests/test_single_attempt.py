@@ -14,6 +14,7 @@ class Attempts(unittest.IsolatedAsyncioTestCase):
         api = APIServer(Config(), driver)
         api._warm_enabled = False
         request = MagicMock(headers={})
+        request.get.side_effect = {}.get
         return driver, api, request
 
     async def test_duplicate_after_failure(self):
