@@ -378,6 +378,7 @@ class OwnedDriverBrowser:
     async def create(self, slot):
         from .api_server import APIServer
 
+        create_started=time.monotonic()
         driver = CDPDriver(
             cdp_port=self.config.chrome.cdp_port, tab_mode="owned",
             instance_id=f"kestrel-rest-worker-{self.config.chrome.cdp_port}-{slot}",
@@ -399,7 +400,7 @@ class OwnedDriverBrowser:
                 foreground_gate=self.foreground,
             )
             self.tabs[slot] = (driver, worker)
-            logger.info("WARMUP_TARGET worker=%s target=%s",slot,driver.target_id)
+            logger.info("WARMUP_TARGET worker=%s target=%s create_ms=%.3f",slot,driver.target_id,(time.monotonic()-create_started)*1000)
         except BaseException as exc:
             known_owned = self.owns_worker_target(driver)
             if driver.target_id and not known_owned:
@@ -425,41 +426,62 @@ class OwnedDriverBrowser:
         driver, worker = self.tabs[slot]
         logger.info("WARMUP_STARTED worker=%s target=%s", slot,driver.target_id)
         warm_started=time.monotonic()
+        stamps={"prepare_start":warm_started}
+        def step(name):
+            stamps[name]=time.monotonic()
+        outcome="failed"
         try:
             prompt = Path(os.getenv("KESTREL_WARMUP_PROMPT_FILE", "/data/config/warmup_prompt.txt")).read_text().strip()
             if not prompt:
                 raise ValueError("Empty warmup prompt")
+            step("prompt_loaded")
             async with MutationLock(*resolve_mutation_lock(driver, True)):
+                step("mutation_lock_acquired")
                 async with self.foreground.scope(driver) as lease:
+                    step("foreground_acquired")
                     await lease.verify()
+                    step("foreground_verified")
                     phase=time.monotonic()
                     raw = await worker._bridge_collect(prompt, "gpt-6.2", 90)
+                    step("send_and_sse_done")
                     logger.info("WARMUP_PHASE worker=%s stage=send_and_sse elapsed_ms=%.3f",slot,(time.monotonic()-phase)*1000)
                 from .json_bridge import reply_object, reply_shape
                 logger.info("WARMUP_REPLY worker=%s shape=%s chars=%s",slot,reply_shape(raw),len(raw))
                 if reply_object(raw) != {"content":"READY","tool_calls":[]}:
                     raise ValueError("Warmup response mismatch")
+                step("reply_validated")
                 phase=time.monotonic()
                 cid = urlsplit(await driver._js_strict("location.href",timeout=4)).path.rstrip("/").split("/")[-1]
                 if not ID_RE.fullmatch(cid) or not driver._is_url_at_conversation(await driver._js_strict("location.href"),cid):
                     raise ValueError("Warmup conversation not confirmed")
                 driver._current_conv_id = cid
+                step("conversation_verified")
                 logger.info("WARMUP_PHASE worker=%s stage=conversation_verified elapsed_ms=%.3f",slot,(time.monotonic()-phase)*1000)
                 phase=time.monotonic()
                 from .model_modes import UI, resolve_mode
                 _, _, effort = resolve_mode(os.getenv("KESTREL_WARMUP_MODEL", "GPT-6.2-instant"))
                 async with self.foreground.scope(driver) as model_lease:
+                    step("model_foreground_acquired")
                     await model_lease.verify()
+                    step("model_foreground_verified")
                     async with asyncio.timeout(15):
                         await UI(driver).set_effort(effort)
                 logger.info("WARMUP_MODEL_READY worker=%s effort=%s elapsed_ms=%.3f",slot,effort,(time.monotonic()-phase)*1000)
+                step("model_ready")
                 worker._init_warm_conv = cid
+                outcome="ready"
                 logger.info("WARMUP_READY worker=%s conversation_id=%s elapsed_ms=%.3f",slot,cid,(time.monotonic()-warm_started)*1000)
         except Exception as exc:
             if isinstance(exc,AuthExpiredError): self.guard.block_auth(getattr(exc,"code","auth_required"))
             if isinstance(exc,RateLimitError): self.guard.note_rate_limit(exc.retry_after)
             logger.warning("WARMUP_FAILED worker=%s type=%s reason=%s network_request_id=%s",slot,type(exc).__name__,getattr(exc,"reason","unavailable"),getattr(exc,"network_request_id",None))
             raise TransientPrepareFailure("Warmup not verified") from exc
+        finally:
+            if os.getenv("KESTREL_SEND_TRACE","1")=="1":
+                phases={k:round((v-warm_started)*1000,3) for k,v in stamps.items()}
+                logger.info("WARMUP_TRACE worker=%s target=%s outcome=%s elapsed_ms=%.3f phases=%s",
+                    slot,driver.target_id,outcome,(time.monotonic()-warm_started)*1000,
+                    json.dumps(phases,separators=(",",":")))
 
     async def idle_safe(self, slot):
         driver, _ = self.tabs[slot]

@@ -1,0 +1,156 @@
+"""Conservative, bounded syntax repair for completed JSON bridge replies.
+
+No model calls, no completion of truncated JSON, no inferred values, and no
+weakening of the original bridge's semantic validation.
+"""
+import json
+import os
+import time
+from collections import Counter
+
+from . import json_bridge as bridge
+from .kestrel import active_trace, audit_event
+
+MAX_EDITS = 64
+_WHITESPACE = " \t\r\n"
+_CONTROL = {"\r": r"\r", "\n": r"\n", "\t": r"\t"}
+
+
+def normalize_syntax(text):
+    """Only remove trailing separators and escape literal CR/LF/TAB in strings.
+
+    Strings, escaped quotes, and nested objects are scanned without interpreting
+    or changing their values. Strict parsing afterward rejects ambiguity,
+    duplicate keys, missing values, truncation and nonfinite numbers.
+    """
+    if not isinstance(text, str) or len(text) > bridge.MAX_REPLY:
+        raise ValueError("size limit")
+    out = []
+    changes = Counter()
+    quoted = escaped = False
+    previous = ""
+    for i, c in enumerate(text):
+        if quoted:
+            if escaped:
+                out.append(c)
+                escaped = False
+            elif c == "\\":
+                out.append(c)
+                escaped = True
+            elif c == '"':
+                out.append(c)
+                quoted = False
+                previous = c
+            elif c in _CONTROL:
+                out.append(_CONTROL[c])
+                changes["literal_control"] += 1
+            else:
+                out.append(c)
+        elif c == '"':
+            out.append(c)
+            quoted = True
+        elif c == ",":
+            # Do not turn a missing array element or value into an empty list.
+            j = i + 1
+            while j < len(text) and text[j] in _WHITESPACE:
+                j += 1
+            if (previous and previous not in "{[,:" and
+                    j < len(text) and text[j] in "]}"):
+                changes["trailing_comma"] += 1
+            else:
+                out.append(c)
+                previous = c
+        else:
+            out.append(c)
+            if c not in _WHITESPACE:
+                previous = c
+        if sum(changes.values()) > MAX_EDITS:
+            raise ValueError("repair budget exceeded")
+    if quoted or escaped:
+        raise ValueError("unterminated string")
+    return "".join(out), changes
+
+
+def _unwrap(raw):
+    s, _ = bridge.reply_boundary(raw)
+    wrapper = bridge.FENCE.fullmatch(s)
+    if wrapper is not None:
+        return wrapper.group(1).strip(bridge.EXTERIOR)
+    wrapper = bridge.ENVELOPE_TAG.fullmatch(s)
+    if wrapper is not None:
+        return wrapper.group("body").strip(bridge.EXTERIOR)
+    return s
+
+
+def _strict_or_normalized(text):
+    try:
+        return bridge.strict_loads(text), Counter()
+    except json.JSONDecodeError:
+        fixed, edits = normalize_syntax(text)
+        if not edits:
+            raise
+        return bridge.strict_loads(fixed), edits
+
+
+def repair(raw, body, original, *, emitted=""):
+    """Return a fully validated reply or raise the original/semantic error."""
+    if (original.reason not in ("invalid_json", "function_arguments") or
+            not isinstance(original.__cause__, json.JSONDecodeError) or
+            not isinstance(raw, str) or len(raw) > bridge.MAX_REPLY):
+        raise original
+    try:
+        envelope, edits = _strict_or_normalized(_unwrap(raw))
+        if not isinstance(envelope, dict):
+            raise original
+        calls = envelope.get("tool_calls", [])
+        if isinstance(calls, list):
+            for call in calls:
+                fn = call.get("function") if isinstance(call, dict) else None
+                if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
+                    continue
+                args, inner_edits = _strict_or_normalized(fn["arguments"])
+                if inner_edits:
+                    fn["arguments"] = args
+                    edits.update({"arguments_" + k: v for k, v in inner_edits.items()})
+                if sum(edits.values()) > MAX_EDITS:
+                    raise original
+        if not edits:
+            raise original
+        if emitted and (not isinstance(envelope.get("content"), str)
+                        or not envelope["content"].startswith(emitted)):
+            raise bridge.BridgeError("Live content differs from verified final reply")
+        fixed = json.dumps(envelope, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    except (ValueError, RecursionError, TypeError):
+        raise original from None
+    # The same strict schema, tool choice, name, arguments, refusal and
+    # structured content checks apply to repaired replies as to normal replies.
+    message, finish = bridge.parse_reply(fixed, body)
+    return message, finish, dict(edits)
+
+
+def parse_reply(raw, body, *, emitted="", attempt="initial"):
+    """Strict first, then at most one local normalization, never blind retry."""
+    try:
+        return bridge.parse_reply(raw, body)
+    except bridge.BridgeError as original:
+        if (os.getenv("KESTREL_STREAM_GUARD", "1") != "1" or
+                original.reason not in ("invalid_json", "function_arguments") or
+                not isinstance(original.__cause__, json.JSONDecodeError)):
+            raise
+        started = time.monotonic()
+        trace = active_trace.get()
+        report = {"attempt": attempt, "initial_reason": original.reason,
+                  **bridge.parse_error_diagnostics(original)}
+        try:
+            message, finish, edits = repair(raw, body, original, emitted=emitted)
+        except bridge.BridgeError as exc:
+            report.update(outcome="rejected", reason=exc.reason)
+            raise
+        else:
+            report.update(outcome="repaired", edits=edits)
+            return message, finish
+        finally:
+            report["elapsed_ms"] = round((time.monotonic()-started)*1000,3)
+            if trace is not None:
+                trace.setdefault("stream_guard_attempts", []).append(report)
+            audit_event("stream_guard", **report)

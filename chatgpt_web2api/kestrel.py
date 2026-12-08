@@ -250,7 +250,14 @@ class Runtime:
             response = await handler(request)
             pending=response.get("bridge_pending_sse")
             if os.getenv("KESTREL_LOG_RESPONSE_BODY","1") == "1":
-                live_payload(request_id,"response_body",pending if pending is not None else getattr(response,"body",None))
+                early = response.pop("bridge_live_log",None)
+                truncated = response.pop("bridge_live_log_truncated",False)
+                if early is not None and pending is not None:
+                    if truncated:
+                        audit_event("response_body_log_truncated",live_prefix_bytes=len(early))
+                    live_payload(request_id,"response_body",bytes(early)+pending)
+                else:
+                    live_payload(request_id,"response_body",pending if pending is not None else getattr(response,"body",None))
             if pending is not None:
                 # The dispatcher/owned lease has returned; only HTTP delivery
                 # remains. Let aiohttp finalize EOF after middleware returns.
@@ -337,6 +344,7 @@ class Runtime:
                 "send_to_first_content_ms":("submitted","first_content"),
                 "ack_ms":("submitted","acknowledged"),
                 "ttft_ms":("received","first_content"),
+                "client_first_content_ms":("received","client_first_content"),
                 "generation_observed_ms":("first_content","last_content"),
                 "completion_observed_ms":("submitted","finished"),
                 "observer_wait_ms":("observer_start","first_content"),
@@ -354,7 +362,7 @@ class Runtime:
             sample.update(_audit_response(response))
             sample.update(trace.get("bridge_stream_error",{}))
             for key in ("json_bridge","bridge_ignored_parameters","bridge_ignored_message_fields","bridge_invalid_first_response","bridge_repair_attempted","bridge_repair_succeeded",
-                        "bridge_validation","bridge_attempts","bridge_finish_reason","bridge_tool_call_count","bridge_response_chars","bridge_delivery_state","bridge_sse_done_written","bridge_initial_reply_shape","bridge_repair_reply_shape","bridge_initial_failure_reason","bridge_failure_reason"):
+                        "bridge_validation","bridge_attempts","bridge_finish_reason","bridge_tool_call_count","bridge_response_chars","bridge_live_content_chars","bridge_live_content_frames","stream_guard_attempts","bridge_delivery_state","bridge_sse_done_written","bridge_initial_reply_shape","bridge_repair_reply_shape","bridge_initial_failure_reason","bridge_failure_reason"):
                 if key in trace:sample[key]=trace[key]
             sample["http_status"]=response.status if response is not None else trace.get("bridge_stream_http_status")
             sample["submission_state"]=("acknowledged" if "acknowledged" in stamps else "submitted" if "submitted" in stamps
@@ -374,7 +382,7 @@ class Runtime:
             logger.info("Kestrel request id=%s timings=%s",trace["id"],sample)
             result_keys=("http_status","total_ms","submission_state","cdp_calls","body_shape_observed","json_bridge",
                          "bridge_validation","bridge_ignored_parameters","bridge_ignored_message_fields","bridge_attempts","bridge_finish_reason",
-                         "bridge_tool_call_count","bridge_response_chars","bridge_delivery_state","bridge_sse_done_written","bridge_initial_reply_shape","bridge_repair_reply_shape","bridge_initial_failure_reason","bridge_failure_reason",
+                         "bridge_tool_call_count","bridge_response_chars","bridge_live_content_chars","bridge_live_content_frames","stream_guard_attempts","bridge_delivery_state","bridge_sse_done_written","bridge_initial_reply_shape","bridge_repair_reply_shape","bridge_initial_failure_reason","bridge_failure_reason",
                          "bridge_repair_attempted","bridge_repair_succeeded","error_code","error_param","error_type","timeout_stage")
             logger.info("API result id=%s status=%s details=%s",trace["id"],status,
                         json.dumps({k:sample[k] for k in result_keys if k in sample},ensure_ascii=True,separators=(",",":")))
@@ -389,7 +397,7 @@ class Runtime:
             return error
         successful = [s for s in self.samples if s["status"] == "200"]
         summary = {}
-        for k in ("total_ms","queue_ms","dispatcher_wait_ms","post_pool_queue_ms","mutation_lock_ms","recovery_ms","navigation_ms","validation_ms","submit_ms","request_to_send_ms","pool_acquire_ms","foreground_wait_ms","foreground_activation_ms","foreground_probe_ms","foreground_switch_ms","foreground_focus_ms","foreground_verify_ms","send_ready_ms","send_dispatch_ms","baseline_ms","listener_check_ms","anchor_ms","composer_input_ms","guard_ms","send_click_ms","send_to_first_content_ms","ack_ms","ttft_ms","generation_observed_ms","completion_observed_ms","finalization_ms","observer_wait_ms","observer_total_ms","post_ack_ms","cdp_calls"):
+        for k in ("total_ms","queue_ms","dispatcher_wait_ms","post_pool_queue_ms","mutation_lock_ms","recovery_ms","navigation_ms","validation_ms","submit_ms","request_to_send_ms","pool_acquire_ms","foreground_wait_ms","foreground_activation_ms","foreground_probe_ms","foreground_switch_ms","foreground_focus_ms","foreground_verify_ms","send_ready_ms","send_dispatch_ms","baseline_ms","listener_check_ms","anchor_ms","composer_input_ms","guard_ms","send_click_ms","send_to_first_content_ms","ack_ms","ttft_ms","client_first_content_ms","generation_observed_ms","completion_observed_ms","finalization_ms","observer_wait_ms","observer_total_ms","post_ack_ms","cdp_calls"):
             values = sorted(s[k] for s in successful if k in s)
             if values:
                 summary[k] = {"n":len(values),"p50":values[math.ceil(.5*len(values))-1],"p95":values[math.ceil(.95*len(values))-1],"p99":values[math.ceil(.99*len(values))-1]}
@@ -423,7 +431,7 @@ class Runtime:
         dispatcher = self.dispatcher_status() if self.dispatcher_status else None
         # Authenticated and bounded; only timings, opaque request IDs and
         # fixed diagnostic categories. No prompts, URLs or browser payloads.
-        recent_fields = ("request_id","status","total_ms","navigation_ms","validation_ms",
+        recent_fields = ("request_id","status","total_ms","client_first_content_ms","navigation_ms","validation_ms",
                          "request_to_send_ms","send_to_first_content_ms","finalization_ms",
                          "foreground_activation_ms","foreground_wait_ms","composer_input_ms",
                          "submit_ms","cdp_calls","pool_acquire_ms","send_ready_ms","send_dispatch_ms",
@@ -435,7 +443,7 @@ class Runtime:
                          "request_shape","error_code","error_param","error_type","json_bridge",
                          "bridge_ignored_parameters","bridge_ignored_message_fields","bridge_invalid_first_response","bridge_repair_attempted","bridge_repair_succeeded",
                          "http_status","submission_state","bridge_validation","bridge_attempts","bridge_finish_reason",
-                         "bridge_tool_call_count","bridge_response_chars","bridge_delivery_state","bridge_sse_done_written","bridge_initial_reply_shape","bridge_repair_reply_shape","bridge_initial_failure_reason","bridge_failure_reason")
+                         "bridge_tool_call_count","bridge_response_chars","bridge_live_content_chars","bridge_live_content_frames","stream_guard_attempts","bridge_delivery_state","bridge_sse_done_written","bridge_initial_reply_shape","bridge_repair_reply_shape","bridge_initial_failure_reason","bridge_failure_reason")
         recent = [{k: sample[k] for k in recent_fields if k in sample}
                   for sample in list(self.samples)[-32:]]
         from .json_bridge import enabled

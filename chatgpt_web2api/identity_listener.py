@@ -101,6 +101,9 @@ class CaptureScope:
         from .network_reply import NetworkReply
         self.network = NetworkReply(conversation_id)
         self.network_task = None
+        from .send_trace import SendTrace
+        from .kestrel import active_trace
+        self.send_trace = SendTrace((active_trace.get() or {}).get('id'), send_sequence_id)
 
     def _arm(self) -> None:
         """Resolve the wait future when a result lands or the scope closes."""
@@ -120,11 +123,15 @@ class CaptureScope:
             self._future.set_result(CaptureResult(reason="scope_closed"))
         if self.network_task is not None and not self.network_task.done():
             self.network_task.cancel()
+        self.send_trace.update(send_posts=self.send_posts, http_status=self.observed_status)
+        self.send_trace.close()
         self._listener._clear_active_scope(self)
 
     def _resolve(self, result: CaptureResult) -> None:
         """Called by the listener when a matching POST is observed."""
         if self._future is not None and not self._future.done():
+            self.send_trace.mark('identity_resolved')
+            self.send_trace.update(identity_reason=result.reason)
             self._future.set_result(result)
 
 
@@ -335,6 +342,12 @@ class IdentityListener:
             scope.send_posts += 1
             if scope.send_posts == 1:
                 scope.observed_request_id = params.get("requestId")
+                scope.send_trace.mark('post_seen')
+                from .send_trace import number
+                scope.send_trace.update(post_cdp_timestamp=number(params.get('timestamp')))
+                wall=number(params.get('wallTime'))
+                if wall is not None and 0 <= wall <= 10**11:
+                    scope.send_trace.update(post_browser_wall_ms=round(wall*1000,3))
             else:
                 scope.capture_reason = "multiple_send_posts"
                 scope.network.fail("multiple_send_posts")
@@ -354,6 +367,17 @@ class IdentityListener:
             return
         params = msg.get("params") or {}
         if params.get("requestId") == scope.observed_request_id:
+            scope.send_trace.mark('http_headers')
+            if scope.send_trace.enabled:
+                from .send_trace import number
+                response=params.get("response") or {}
+                timing=response.get("timing") or {}
+                scope.send_trace.update(headers_cdp_timestamp=number(params.get("timestamp")))
+                for key in ("dnsStart","dnsEnd","connectStart","connectEnd","sslStart","sslEnd",
+                            "sendStart","sendEnd","receiveHeadersStart","receiveHeadersEnd"):
+                    value=number(timing.get(key))
+                    if value is not None and 0 <= value <= 10**8:
+                        scope.send_trace.update(**{"cdp_"+key:round(value,3)})
             status = (params.get("response") or {}).get("status")
             if isinstance(status, (int,float)):
                 scope.observed_status = status
@@ -370,6 +394,7 @@ class IdentityListener:
 
     async def _open_network_stream(self, scope, request_id):
         try:
+            scope.send_trace.mark("sse_open_start")
             result = await self._driver._cdp("Network.streamResourceContent",{"requestId":request_id},timeout=5,_retry=False)
             if scope._closed or scope is not self._active_scope:
                 return
@@ -378,6 +403,7 @@ class IdentityListener:
                 return
             n=scope.network
             n.started=True
+            scope.send_trace.mark('sse_open_end')
             n.feed_b64(result["result"].get("bufferedData"))
             for data in n.pending:
                 n.feed_b64(data)
@@ -401,6 +427,7 @@ class IdentityListener:
         if scope is None: return
         data=msg["params"].get("data")
         if not data: return
+        scope.send_trace.mark("first_cdp_data")
         n=scope.network
         if n.started:
             n.feed_b64(data)
@@ -433,12 +460,16 @@ class IdentityListener:
             params = msg.get("params") or {}
             req = params.get("request") or {}
             request_id = params.get("requestId")
+            scope.send_trace.mark('parse_start')
             post_data = req.get("postData")
+            scope.send_trace.update(postdata_inline=bool(post_data))
 
             if not post_data:
                 # Failure-mode C: postData absent → try getRequestPostData once.
                 self.postdata_missing_count += 1
+                scope.send_trace.mark('postdata_fetch_start')
                 post_data = await self._fetch_post_data(request_id)
+                scope.send_trace.mark('postdata_fetch_end')
                 if not post_data:
                     scope.capture_reason = "postdata_missing"
                     self._record_fallback_reason("postdata_missing")
@@ -446,7 +477,9 @@ class IdentityListener:
 
             # Parse + validate.
             try:
+                scope.send_trace.mark('json_parse_start')
                 parsed = json.loads(post_data)
+                scope.send_trace.mark('json_parse_end')
             except (json.JSONDecodeError, TypeError) as e:
                 scope.capture_reason = "postdata_unparseable"
                 self._record_fallback_reason("postdata_unparseable")
@@ -480,11 +513,16 @@ class IdentityListener:
             body_text = "\n".join(str(p) for p in parts if isinstance(p, str))
             if scope is not self._active_scope or scope._closed or scope.send_posts != 1:
                 return
+            scope.send_trace.mark('hash_start')
             actual = normalize_sent_text(body_text)
             if not actual.strip():
                 scope.capture_reason = "missing_user_text"
                 return
-            if hash_sent_text(body_text) != scope.expected_text_hash:
+            matched = hash_sent_text(body_text) == scope.expected_text_hash
+            scope.send_trace.mark('hash_end')
+            scope.send_trace.update(hash_match=matched, post_text_chars=len(body_text),
+                post_text_parts=sum(isinstance(p,str) for p in parts),post_text_bytes=len(body_text.encode("utf-8")))
+            if not matched:
                 expected = scope.expected_text
                 if expected is None:
                     scope.capture_reason = "text_mismatch"
@@ -496,6 +534,8 @@ class IdentityListener:
                         (index for index, (left, right) in enumerate(zip(expected, actual))
                          if left != right), min(len(expected), len(actual)),
                     )
+                    scope.send_trace.mismatch(expected,actual,difference)
+                    scope.send_trace.mark('parse_end')
                     if request_id and request_id == scope.observed_request_id:
                         scope.reformatted_uuid = str(uuid)
                     scope.capture_reason = (
@@ -507,6 +547,7 @@ class IdentityListener:
                 logger.info("identity_capture: matched after trimming outer whitespace (seq=%d)",
                             scope.send_sequence_id)
 
+            scope.send_trace.mark('parse_end')
             self.capture_success_count += 1
             scope._resolve(CaptureResult(
                 uuid=uuid,
@@ -520,6 +561,8 @@ class IdentityListener:
             )
         except Exception:
             logger.exception("identity_listener: error processing send POST")
+        finally:
+            scope.send_trace.mark("parse_end")
 
     async def _fetch_post_data(self, request_id: str | None) -> str | None:
         """Failure-mode C: try Network.getRequestPostData if postData absent."""

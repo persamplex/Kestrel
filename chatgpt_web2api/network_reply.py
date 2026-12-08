@@ -205,27 +205,67 @@ class NetworkReply:
             return None
         return self.conversation_id, candidates[0]
 
-    async def wait(self, captured_id, timeout, idle=30):
+    def _live_candidate(self, captured_id):
+        # Live data may come only from the public final answer, never from
+        # analysis/commentary/tool channels or an ambiguous assistant identity.
+        if not self.conversation_id or not captured_id or (self.input_id is not None and self.input_id != captured_id):
+            return None
+        candidates = []
+        for m in self.messages.values():
+            if ((m.get("author") or {}).get("role") != "assistant"
+                    or m.get("channel") != "final" or m.get("recipient") != "all"):
+                continue
+            c = m.get("content") or {}
+            parts = c.get("parts")
+            if c.get("content_type") == "text" and isinstance(parts,list) and all(isinstance(x,str) for x in parts):
+                candidates.append((m["id"], "\n".join(parts)))
+        return candidates[0] if len(candidates) == 1 else None
+
+    async def updates(self, captured_id, timeout, idle=30, *, live=False):
+        """Yield append-only public text before DONE; verify terminal result separately."""
         deadline = time.monotonic()+timeout
         start = time.monotonic()
-        # The observer now starts at POST capture, not after the helper
-        # returns. Allow normal upstream response-header latency.
         first_stream_deadline=start+idle
-        while not self.done and not self.failed:
+        emitted = ""
+        message_id = None
+        while not self.failed:
+            if self.done:
+                break
+            if live:
+                candidate = self._live_candidate(captured_id)
+                if message_id is not None and (not candidate or candidate[0] != message_id or not candidate[1].startswith(emitted)):
+                    self.failed = "live_answer_changed"
+                    break
+                if candidate and len(candidate[1]) > len(emitted):
+                    message_id = candidate[0]
+                    delta = candidate[1][len(emitted):]
+                    emitted = candidate[1]
+                    yield delta
+                    # Re-evaluate on resumption: producer may have received
+                    # more SSE events while the client was applying backpressure.
+                    continue
             now=time.monotonic()
             remaining=min(deadline-now, (self.last_activity+idle-now) if self.started else (first_stream_deadline-now))
             if remaining <= 0:
                 self.fail("stream_timeout" if self.started else "stream_not_started")
-                return None
+                break
             self.changed.clear()
             try:
                 await asyncio.wait_for(self.changed.wait(),remaining)
             except TimeoutError:
                 self.fail("stream_timeout" if self.started else "stream_not_started")
-                return None
+                break
         result=self.result(captured_id)
         if result is None and not self.failed:
             self.failed=("missing_conversation_id" if not self.conversation_id else
                          "input_identity_mismatch" if self.input_id and self.input_id!=captured_id else
                          "terminal_assistant_unverified")
-        return result
+        if emitted and result:
+            candidate = self._live_candidate(captured_id)
+            if not candidate or candidate[0] != message_id or not result[1].startswith(emitted):
+                self.failed = "live_answer_changed"
+
+    async def wait(self, captured_id, timeout, idle=30):
+        async for _ in self.updates(captured_id, timeout, idle):
+            pass
+        return self.result(captured_id)

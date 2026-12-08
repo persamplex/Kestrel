@@ -209,6 +209,8 @@ class BridgeHTTPTests(fixture.OwnedPoolTests):
                 yield StreamChunk(delta="",finish_reason="stop",final_text=v[1])
                 return
             yield StreamChunk(delta=v[:len(v)//2])
+            if getattr(self,"live_gate",None) is not None:
+                await self.live_gate.wait()
             yield StreamChunk(delta=v[len(v)//2:])
             yield StreamChunk(delta="",finish_reason="stop")
         for name,fn in (("_js_strict",js),("send_and_stream",send)):
@@ -408,6 +410,62 @@ class BridgeHTTPTests(fixture.OwnedPoolTests):
         self.assertEqual((await r.json())["choices"][0]["message"]["content"],"fixture answer")
         self.assertEqual(len(self.sent),1)
         self.assertEqual(self.api._kestrel.samples[-1]["bridge_attempts"][0]["text_source"],"final_snapshot")
+
+    async def test_content_arrives_before_upstream_done(self):
+        self.live_gate=asyncio.Event()
+        self.responses=[json.dumps({"content":"a"*100,"tool_calls":[]})]
+        try:
+            r=await self.bridge_post(BODY)
+            observed=[]
+            async with asyncio.timeout(2):
+                while not observed:
+                    line=await r.content.readline()
+                    if line.startswith(b"data: {"):
+                        frame=json.loads(line[6:])
+                        value=frame["choices"][0]["delta"].get("content")
+                        if value:observed.append(value)
+            self.assertFalse(self.live_gate.is_set())
+            self.assertEqual(self.api._successful_responses,0)
+            self.assertLess(len(observed[0]),100)
+        finally:
+            self.live_gate.set()
+        raw=await r.text()
+        for line in raw.splitlines():
+            if line.startswith("data: {"):
+                value=json.loads(line[6:])["choices"][0]["delta"].get("content")
+                if value:observed.append(value)
+        self.assertEqual("".join(observed),"a"*100)
+        self.assertIn("data: [DONE]",raw)
+
+    async def test_stream_guard_repairs_tools_without_replaying_live_content(self):
+        expected="متن زنده بدون تکرار"
+        reply={"content":expected,"tool_calls":[{"type":"function","function":{"name":"lookup","arguments":"{\"q\":\"fixture\",}"}}]}
+        self.responses=[json.dumps(reply,ensure_ascii=False)[:-1]+",}"]
+        r=await self.bridge_post(BODY)
+        raw=await r.text()
+        rows=[json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        content="".join(f["choices"][0]["delta"].get("content","") for f in rows)
+        self.assertEqual(content,expected)
+        calls=[call for f in rows for call in f["choices"][0]["delta"].get("tool_calls",[])]
+        self.assertEqual(len(calls),1)
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]),{"q":"fixture"})
+        self.assertEqual(rows[-1]["choices"][0]["finish_reason"],"tool_calls")
+        self.assertIn("data: [DONE]",raw)
+        self.assertEqual(len(self.sent),1)
+        trace=self.api._kestrel.samples[-1]
+        self.assertEqual(trace["stream_guard_attempts"][0]["outcome"],"repaired")
+        self.assertFalse(trace.get("bridge_repair_attempted",False))
+
+    async def test_invalid_after_live_content_never_repairs(self):
+        self.responses=['{"content":"partial visible text","tool_calls":[INVALID]}']
+        r=await self.bridge_post(BODY)
+        raw=await r.text()
+        frames=[json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        content="".join(f["choices"][0]["delta"].get("content","") for f in frames if "choices" in f)
+        self.assertEqual(content,"partial visible text")
+        self.assertIn("invalid_model_json",raw)
+        self.assertNotIn("[DONE]",raw)
+        self.assertEqual(len(self.sent),1)
 
     async def test_terminal_sse_written_after_owned_lease_released(self):
         from aiohttp import web

@@ -1743,6 +1743,7 @@ class CDPDriver:
         budgets=None,
         model: str | None = None,
         buffered: bool = False,
+        live: bool = False,
     ) -> AsyncIterator[StreamChunk]:
         """Submit once and consume only the correlated original network stream."""
         from .kestrel import mark, audit_event, measure_phase, mark_label, active_trace
@@ -1750,6 +1751,7 @@ class CDPDriver:
         from .network_reply import NetworkReplyError
         from .console_helpers import send_report
         mark("send_start")
+        send_started=time.monotonic()
         self._assert_owned_tab_required()
         capture_scope=None
         helper_task=None
@@ -1760,6 +1762,7 @@ class CDPDriver:
         if self._identity_listener is None or not await self._identity_listener.reenable_if_stale():
             raise NetworkReplyError("network_listener_unavailable")
         mark("listener_check_end")
+        listener_ready_at=time.monotonic()
         try:
             from .dom_wait import wait_dom
             helper_ready = """typeof window.sendMessage==='function' && (typeof window.CGPT?.status!=='function' || window.CGPT.status()?.busy!==true) && (typeof window.isSendBusy!=='function' || !window.isSendBusy()) && [...document.querySelectorAll('[contenteditable=true][role=textbox],textarea#prompt-textarea,input[placeholder="Ask ChatGPT"],textarea[placeholder="Ask ChatGPT"]')].some(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&getComputedStyle(e).visibility==='visible'&&!e.matches(':disabled,[readonly],[aria-disabled=true]')&&!e.closest('[inert]')})"""
@@ -1768,6 +1771,7 @@ class CDPDriver:
                 logger.warning("SEND_HELPER request_id=%s target=%s status=helper_not_ready",request_id,self._target_id)
                 raise NetworkReplyError("send_helper_unavailable_or_busy")
             mark("composer_input_end")
+            editor_ready_at=time.monotonic()
             if self._identity_listener is not None and self._identity_listener.is_alive():
                 capture_scope = self._identity_listener.arm_capture_scope(
                     expected_text_hash=hash_sent_text(text),
@@ -1777,6 +1781,13 @@ class CDPDriver:
                 )
             if capture_scope is None:
                 raise NetworkReplyError("network_listener_unavailable")
+            st=capture_scope.send_trace
+            st.update(target=self._target_id,input_chars=len(text),
+                listener_ready_ms=round((listener_ready_at-send_started)*1000,3),
+                editor_ready_ms=round((editor_ready_at-listener_ready_at)*1000,3))
+            if st.enabled:
+                st.stamps.update(send_start=send_started,editor_ready=editor_ready_at)
+            st.mark("scope_armed")
             mark("guard_start")
             foreground = self._foreground_lease
             if foreground is not None:
@@ -1784,6 +1795,7 @@ class CDPDriver:
             elif self._submission_guard is not None:
                 await self._submission_guard(self)
             mark("guard_end")
+            st.mark("guard_end")
             self._console_diagnostics.begin(text)
             helper_started=time.monotonic()
             helper_timeout_ms=300000 if len(text)>16000 else 15000
@@ -1791,7 +1803,50 @@ class CDPDriver:
             helper_timeout_ms=min(helper_timeout_ms,max(1000,int(effective_timeout*1000)))
             # V8 uses timeout (not timeoutMs). Keep its draft protection and
             # internal insertion fallback; never call the helper a second time.
-            expression="""(async()=>{if(location.origin!=='https://chatgpt.com'||!(%s))return {status:'helper_not_ready',success:false,code:'HELPER_NOT_READY',sent:false};const r=await window.sendMessage(%s,{timeout:%d,replaceDraft:false,send:true});return {status:r?.status,code:r?.code,stage:r?.stage,success:r?.success,sent:r?.sent,verified:r?.verified,method:r?.method,version:r?.version,mutationMs:r?.mutationMs,insertMs:r?.insertMs,clickMs:r?.clickMs,elapsedMs:r?.elapsedMs,characters:r?.characters};})()"""%(helper_ready,json.dumps(text,ensure_ascii=True),helper_timeout_ms)
+            expression="""(async()=>{if(location.origin!=='https://chatgpt.com'||!(%s))return {status:'helper_not_ready',success:false,code:'HELPER_NOT_READY',sent:false};const r=await window.sendMessage(%s,{timeout:%d,replaceDraft:false,send:true});return {status:r?.status,code:r?.code,stage:r?.stage,success:r?.success,sent:r?.sent,verified:r?.verified,method:r?.method,version:r?.version,mutationMs:r?.mutationMs,insertMs:r?.insertMs,clickMs:r?.clickMs,elapsedMs:r?.elapsedMs,characters:r?.characters};})()"""%(helper_ready,("traceExpected" if capture_scope.send_trace.enabled else json.dumps(text,ensure_ascii=True)),helper_timeout_ms)
+            # Passive, bounded browser diagnostics. No fetch override or
+            # synthetic clicks. Keep all timestamps in the browser clock.
+            if capture_scope.send_trace.enabled:
+                observer = """(async(traceExpected)=>{
+const start=performance.now(),wall=performance.timeOrigin+start,now=()=>performance.now()-start;
+const t={browser_start_wall_ms:wall,input_events:0,mutation_events:0,click_events:0,stage_changes:[]};
+const editor='[contenteditable=true][role=textbox],textarea#prompt-textarea,#prompt-textarea';
+const norm=v=>v.replace(/\\r\\n?/g,'\\n').replace(/\\u00a0/g,' ').normalize('NFC');
+const expected=norm(traceExpected);
+const findEditor=()=>[...document.querySelectorAll(editor)].find(e=>e.getClientRects().length);
+const snap=(e,prefix)=>{
+ if(!e)return;
+ const raw=typeof e.value==='string'?e.value:(e.innerText??e.textContent??'');
+ if(raw.length>2097152)return;
+ const v=norm(raw);
+ t[prefix+'_chars']=[...v].length;t[prefix+'_matches']=v===expected;
+};
+const path=e=>e.composedPath().filter(x=>x instanceof Element);
+const input=e=>{const el=path(e).find(x=>x.matches(editor));if(el){const n=now();t.first_input_ms??=n;t.last_input_ms=n;t.input_events++;}};
+const click=e=>{
+ const elements=path(e), btn=elements.find(x=>x.matches('button,[role=button],input[type=submit]'));
+ if(!btn)return;
+ t.click_events++;t.first_button_click_ms??=now();
+ const id=btn.getAttribute('data-testid')||'',label=btn.getAttribute('aria-label')||'';
+ const known=id==='send-button'||id==='composer-submit-button'||(/^(send|submit)( prompt| message)?$/i).test(label);
+ const form=btn.closest('form');const submit=btn.matches('button[type=submit],input[type=submit]')&&!!form?.querySelector(editor);
+ if(known||submit){const n=now();t.send_click_ms??=n;t.send_click_wall_ms??=wall+n;snap(findEditor(),'click_editor');}
+};
+const key=e=>{if(e.key==='Enter'&&!e.shiftKey&&path(e).some(x=>x.matches(editor)))t.enter_ms??=now();};
+const ed=findEditor();snap(ed,'initial_editor');
+const mo=new MutationObserver(records=>{const n=now();t.first_mutation_ms??=n;t.last_mutation_ms=n;t.mutation_events+=records.length;});
+if(ed)mo.observe(ed,{childList:true,subtree:true,characterData:true});
+const allowed=new Set(['initializing','finding_editor','checking_draft','inserting','verifying','waiting_for_send','sending','confirming','completed']);
+let prev=null,lastTick=now(),lag=0;
+const poll=setInterval(()=>{const n=now();lag=Math.max(lag,n-lastTick-100);lastTick=n;
+ try{const state=typeof window.sendStatus==='function'?window.sendStatus():null;const stage=state?.stage;
+ if(allowed.has(stage)&&stage!==prev&&t.stage_changes.length<24){t.stage_changes.push({stage,ms:n});prev=stage;}}catch{}
+},100);
+window.addEventListener('input',input,true);window.addEventListener('click',click,true);window.addEventListener('keydown',key,true);
+try{const result=await (%s);t.browser_elapsed_ms=now();return {...result,sendTrace:t};}
+finally{clearInterval(poll);t.max_timer_lag_ms=Math.max(0,lag);mo.disconnect();window.removeEventListener('input',input,true);window.removeEventListener('click',click,true);window.removeEventListener('keydown',key,true);}
+})(%s)"""
+                expression=observer % (expression,json.dumps(text,ensure_ascii=True))
             original_socket=self._ws
             deadline=helper_started+effective_timeout
 
@@ -1800,6 +1855,7 @@ class CDPDriver:
                 # the browser did not submit. The scoped SSE remains authoritative.
                 nonlocal helper_outcome,helper_report
                 try:
+                    capture_scope.send_trace.mark("helper_dispatch")
                     reply=await self._cdp("Runtime.evaluate",{"expression":expression,"awaitPromise":True,
                         "returnByValue":True,"timeout":helper_timeout_ms+9000},
                         timeout=helper_timeout_ms/1000+10,_retry=False)
@@ -1808,6 +1864,8 @@ class CDPDriver:
                         helper_report={"status":status,"helper_code":status.upper()}
                     else:
                         value=reply.get("result",{}).get("result",{}).get("value")
+                        capture_scope.send_trace.mark("helper_return")
+                        capture_scope.send_trace.helper(value)
                         helper_report=send_report(value)
                         status=helper_report["status"]
                 except asyncio.CancelledError:
@@ -1820,6 +1878,12 @@ class CDPDriver:
                     status="transport_error"
                     helper_report={"status":status,"helper_code":"TRANSPORT_ERROR"}
                 helper_outcome=status
+                capture_scope.send_trace.mark("helper_return")
+                capture_scope.send_trace.update(helper_status=status,helper_code=helper_report.get("helper_code"),
+                    helper_click_ms=helper_report.get("clickMs"),helper_insert_ms=helper_report.get("insertMs"),
+                    helper_mutation_ms=helper_report.get("mutationMs"))
+                if capture_scope.send_trace.closed:
+                    capture_scope.send_trace.emit("helper_return")
                 elapsed=round((time.monotonic()-helper_started)*1000,3)
                 (logger.info if status=="submission_indicated" and helper_report.get("success") is True else logger.warning)(
                     "SEND_HELPER request_id=%s target=%s network_request_id=%s elapsed_ms=%.3f %s",
@@ -1844,6 +1908,7 @@ class CDPDriver:
             identity_timeout=min(effective_timeout,helper_timeout_ms/1000+5)
             with measure_phase("identity_wait_ms"):
                 captured_uuid=await self._identity_listener.wait_for_captured_uuid(timeout=identity_timeout)
+            capture_scope.send_trace.mark("identity_resumed")
             if capture_scope.observed_status==401:
                 raise AuthExpiredError()
             if capture_scope.observed_status==429:
@@ -1870,8 +1935,22 @@ class CDPDriver:
                 self._breakers.record_success(BreakerKind.COMPOSER_SEND_READINESS)
             network_wait_started=time.monotonic()
             n=capture_scope.network
-            result=await n.wait(captured_uuid,timeout=max(0,deadline-time.monotonic()),
-                                idle=60 if model and "thinking" in model else 30)
+            def check_live_identity():
+                if (not self.is_connected or self._ws is not original_socket
+                        or self._target_id!=capture_scope.target_id or capture_scope.send_posts!=1
+                        or not capture_scope.observed_request_id or capture_scope.observed_status!=200):
+                    raise NetworkReplyError("network_identity_unverified",capture_scope.observed_request_id,n.conversation_id)
+            if live and buffered:
+                async for delta in n.updates(captured_uuid,timeout=max(0,deadline-time.monotonic()),
+                                             idle=60 if model and "thinking" in model else 30,live=True):
+                    check_live_identity()
+                    mark("first_content")
+                    mark("last_content",replace=True)
+                    yield StreamChunk(delta=delta)
+                result=n.result(captured_uuid)
+            else:
+                result=await n.wait(captured_uuid,timeout=max(0,deadline-time.monotonic()),
+                                    idle=60 if model and "thinking" in model else 30)
             if capture_scope.observed_status==401:
                 raise AuthExpiredError()
             if capture_scope.observed_status==429:

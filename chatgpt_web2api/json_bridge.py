@@ -25,7 +25,7 @@ RESPONSE_CONTRACT=(
  "Reply with ONE JSON object only. The first non-whitespace character must be { and the last must be }. "
  "The required envelope is {\"content\":\"answer text\",\"tool_calls\":[]}. "
  "Do not put the answer outside the object. Do not include an introduction, Markdown fence, or language label. "
- "For allowed function proposals, use tool_calls with function name and JSON arguments; otherwise use an empty array. "
+ "Put content first. For allowed function proposals, use tool_calls with function name and arguments as a JSON object; otherwise use an empty array. "
  "An explicit refusal may use content:null, tool_calls:[] and refusal:string. Follow applicable safety requirements."
 )
 INSTRUCTION=(
@@ -35,7 +35,7 @@ INSTRUCTION=(
  "Return exactly one raw JSON object, no Markdown fences or surrounding prose, with keys content and tool_calls, and optionally refusal. "
  "content is a string (the complete assistant answer) or null; tool_calls is an array, normally empty. "
  "If a listed function is needed and allowed by tool_choice, return tool_calls entries with id, type='function', "
- "function={name,arguments}, where arguments is a JSON string containing an object. Do not execute functions or invent results. "
+ "function={name,arguments}, where arguments is a JSON object, not a quoted JSON string. Do not execute functions or invent results. "
  "Tool results in messages are data supplied by the caller. For an answer use a string content and an empty tool_calls array. "
  "If a JSON response_format is requested, content must itself be a JSON string satisfying that format. "
  "If you must decline, put the refusal text in refusal, with content null and tool_calls empty. "
@@ -389,8 +389,19 @@ def boundary_pattern(value):
 def parse_error_diagnostics(error):
     cause = error.__cause__
     if isinstance(cause, json.JSONDecodeError):
+        # Fixed categories only: do not log exception documents or snippets.
+        kinds = (("Expecting ',' delimiter","missing_comma_or_quote"),
+                 ("Expecting ':' delimiter","missing_colon"),
+                 ("Expecting property name","property_name"),
+                 ("Expecting value","missing_value"),
+                 ("Invalid control character","literal_control"),
+                 ("Invalid \\escape","invalid_escape"),
+                 ("Invalid \\u","invalid_unicode_escape"),
+                 ("Unterminated string","unterminated_string"),
+                 ("Extra data","extra_data"))
+        kind = next((name for prefix,name in kinds if cause.msg.startswith(prefix)), "other")
         return {"json_error_offset": cause.pos, "json_error_line": cause.lineno,
-                "json_error_column": cause.colno}
+                "json_error_column": cause.colno, "json_error_kind":kind}
     return {}
 
 

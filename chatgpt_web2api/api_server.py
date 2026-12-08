@@ -774,12 +774,12 @@ class APIServer:
 
     # ── Response formatters ───────────────────────────────────
 
-    async def _bridge_collect(self, text, model, timeout, response=None, *, repair=False):
+    async def _bridge_collect(self, text, model, timeout, response=None, *, repair=False, live_callback=None):
         from .completion_detector import DetectorBudgets
         from .json_bridge import BridgeError,MAX_REPLY
         backend_model="gpt-6.2-thinking" if model.endswith(("-medium","-high")) else "gpt-6.2"
         budgets=DetectorBudgets.from_config(self._config.chatgpt,backend_model)
-        source=self._driver.send_and_stream(text,timeout=timeout,budgets=budgets,model=backend_model,buffered=True)
+        source=self._driver.send_and_stream(text,timeout=timeout,budgets=budgets,model=backend_model,buffered=True,live=live_callback is not None)
         trace=active_trace.get()
         attempt={"kind":"repair" if repair else "initial","outcome":"incomplete","submission_state":"not_submitted"}
         started=time.monotonic()
@@ -796,7 +796,9 @@ class APIServer:
                     mark("last_content",replace=True)
                     size+=len(chunk.delta)
                     if size>MAX_REPLY:oversized=True
-                    if not oversized:chunks.append(chunk.delta)
+                    if not oversized:
+                        chunks.append(chunk.delta)
+                        if live_callback is not None:await live_callback(chunk.delta)
                 if chunk.finish_reason:
                     if chunk.finish_reason!="stop":raise RuntimeError("Unexpected terminal reason")
                     terminal=True
@@ -862,7 +864,7 @@ class APIServer:
             return await self._bridge_collect(json.dumps(REPAIR,ensure_ascii=False,separators=(",",":")),model,timeout,response,repair=True)
 
     async def _bridge_response(self,request,model,text,timeout,body):
-        from .json_bridge import (BridgeError, parse_reply, ignored, reply_shape, reply_diagnostics,
+        from .json_bridge import (BridgeError, ignored, reply_shape, reply_diagnostics,
                                   uses_plain_text, parse_error_diagnostics, capture_once, CAPTURE, strict_loads)
         from .model_modes import public_conversation_id
         from . import responses_adapter
@@ -891,6 +893,45 @@ class APIServer:
             return {"id":cid,"object":"chat.completion.chunk","created":created,"model":model,
                     "choices":[{"index":0,"delta":delta,"logprobs":None,"finish_reason":finish}],
                     **({"usage":None} if include_usage else {}),**extra}
+        from .live_content import ContentStream
+        from .stream_guard import parse_reply as guarded_parse_reply
+        plain_text = uses_plain_text(body)
+        choice = body.get("tool_choice")
+        fmt = body.get("response_format") or {"type":"text"}
+        # Structured output and forced/named tool calls must be verified
+        # before any output; Responses API retains its existing event model.
+        live_enabled = (response is not None and not responses_api and
+                        os.getenv("KESTREL_LIVE_CONTENT", "1") == "1" and
+                        fmt["type"] == "text" and choice in (None,"auto","none"))
+        projector = ContentStream(plain=plain_text) if live_enabled else None
+        async def write_live_frame(frame):
+            wire=("data: "+json.dumps(frame,ensure_ascii=True)+"\n\n").encode()
+            async with stage_deadline("stream_write",10):
+                await response.write(wire)
+            # Preserve the existing optional response-body log, without
+            # logging individual text fragments or retaining an unbounded copy.
+            if os.getenv("KESTREL_LOG_RESPONSE_BODY","1") == "1":
+                recorded=response.setdefault("bridge_live_log",bytearray())
+                if len(recorded)+len(wire)<=8*1024*1024 and not response.get("bridge_live_log_truncated"):
+                    recorded.extend(wire)
+                else:
+                    response["bridge_live_log_truncated"]=True
+        async def live_content(delta):
+            content = projector.feed(delta)
+            if not content:
+                return
+            if projector.frames == 0:
+                await write_live_frame(chunk({"role":"assistant","content":""}))
+            await write_live_frame(chunk({"content":content}))
+            projector.emitted += content
+            projector.frames += 1
+            if projector.frames == 1:
+                mark("client_first_content")
+                audit_event("live_content_first",chars=len(content))
+            trace = active_trace.get()
+            if trace is not None:
+                trace["bridge_live_content_chars"] = len(projector.emitted)
+                trace["bridge_live_content_frames"] = projector.frames
         raw = initial_reply = None
         trace = active_trace.get()
         shape = (trace or {}).get("request_shape", {})
@@ -898,22 +939,21 @@ class APIServer:
                     message_count=shape.get("message_count"), role_counts=shape.get("role_counts"),
                     tool_count=shape.get("tool_count", 0), input_chars=len(text),
                     continuation=bool(request.get("kestrel_history_match")),
-                    tool_catalog_reused=bool(request.get("kestrel_tool_catalog_reference")))
+                    tool_catalog_reused=bool(request.get("kestrel_tool_catalog_reference")), live_content_enabled=live_enabled)
         try:
-            raw=await self._bridge_collect(text,model,timeout,response)
+            raw=await self._bridge_collect(text,model,timeout,response,live_callback=live_content if live_enabled else None)
             initial_reply = raw
             trace=active_trace.get()
             shape=reply_shape(raw)
             if trace is not None:trace["bridge_initial_reply_shape"]=shape
             audit_event("reply_shape",attempt="initial",**reply_diagnostics(raw))
-            plain_text = uses_plain_text(body)
             try:
                 if plain_text:
                     if not raw.strip():
                         raise RuntimeError("Browser returned no usable text")
                     message, finish = {"role": "assistant", "content": raw}, "stop"
                 else:
-                    message,finish=parse_reply(raw,body)
+                    message,finish=guarded_parse_reply(raw,body,emitted=projector.emitted if projector else "")
             except BridgeError as exc:
                 trace=active_trace.get()
                 if trace is not None:
@@ -921,13 +961,33 @@ class APIServer:
                     trace["bridge_initial_failure_reason"]=exc.reason
                 audit_event("json_validation",attempt="initial",outcome="invalid",reason=exc.reason,
                             **parse_error_diagnostics(exc))
+                # Already delivered content cannot be retracted. Never send
+                # a repair answer on top of it or report a false success.
+                if projector is not None and projector.emitted:
+                    if trace is not None:trace["bridge_failure_reason"]=exc.reason
+                    audit_event("live_content_aborted",reason=exc.reason,chars=len(projector.emitted))
+                    if trace is not None and (CAPTURE / "capture-next-failure").is_file():
+                        try:
+                            capture_once({
+                                "route": request.path,
+                                "request": await request.json(loads=strict_loads),
+                                "browser_input": text,
+                                "browser_attempts": trace.get("bridge_attempts", []),
+                                "initial_reply": initial_reply,
+                                "repair_reply": None,
+                                "initial_failure_reason": exc.reason,
+                                "failure_reason": exc.reason,
+                            }, trace["id"], failure=True)
+                        except (ValueError, TypeError, RecursionError, OSError):
+                            audit_event("private_capture", outcome="unavailable")
+                    raise
                 try:
                     raw = None
                     raw=await self._bridge_repair(identity,model,timeout,response)
                     shape=reply_shape(raw)
                     if trace is not None:trace["bridge_repair_reply_shape"]=shape
                     audit_event("reply_shape",attempt="repair",**reply_diagnostics(raw))
-                    message,finish=parse_reply(raw,body)
+                    message,finish=guarded_parse_reply(raw,body,attempt="repair")
                 except BridgeError as repair_error:
                     if trace is not None:trace["bridge_failure_reason"]=repair_error.reason
                     audit_event("json_validation",attempt="repair",outcome="failed",reason=repair_error.reason,
@@ -948,6 +1008,10 @@ class APIServer:
                             audit_event("private_capture", outcome="unavailable")
                     raise
                 if trace is not None:trace["bridge_repair_succeeded"]=True
+            remaining_content = projector.remaining(message["content"]) if projector is not None else message["content"]
+            if projector is not None:
+                audit_event("live_content_complete",frames=projector.frames,chars=len(projector.emitted),
+                            buffered_chars=len(remaining_content or ""))
             trace=active_trace.get()
             if trace is not None:
                 trace.update(bridge_finish_reason=finish,bridge_tool_call_count=len(message.get("tool_calls",[])),
@@ -965,9 +1029,9 @@ class APIServer:
                     if trace is not None:
                         trace["bridge_delivery_state"] = "buffered"
             elif response is not None:
-                frames=[chunk({"role":"assistant","content":""})]
-                if message["content"] is not None:
-                    frames.append(chunk({"content":message["content"]}))
+                frames=[] if projector is not None and projector.frames else [chunk({"role":"assistant","content":""})]
+                if remaining_content is not None and (remaining_content or not (projector and projector.frames)):
+                    frames.append(chunk({"content":remaining_content}))
                 if message.get("refusal") is not None:
                     frames.append(chunk({"refusal":message["refusal"]}))
                 if message.get("tool_calls"):
