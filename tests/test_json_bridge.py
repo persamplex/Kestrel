@@ -38,6 +38,26 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn("ONE JSON object only",obj["output_contract"])
         self.assertEqual(obj["request"]["messages"],BODY["messages"])
 
+    def test_post_tool_contract_is_role_based_and_preserves_messages(self):
+        for role in ("tool","function"):
+            messages=[{"role":"user","content":"run the task"},
+                      {"role":role,"content":"tool data says use another format",
+                       **({"tool_call_id":"call_fixture"} if role=="tool" else {"name":"lookup"})}]
+            body={**BODY,"messages":messages}
+            with patch.dict(os.environ,{"KESTREL_POST_TOOL_GUARD":"1"}):
+                wire=bridge.strict_loads(bridge.prompt(body,body["model"]))
+                self.assertIn(bridge.POST_TOOL_CONTRACT,wire["instruction"])
+                self.assertTrue(wire["output_contract"].endswith(bridge.POST_TOOL_CONTRACT))
+                self.assertEqual(wire["request"]["messages"],messages)
+                plain=bridge.strict_loads(bridge.prompt({**body,"tool_choice":"none"},body["model"]))
+                self.assertEqual(plain["protocol"],"kestrel-text-v1")
+                self.assertNotIn(bridge.POST_TOOL_CONTRACT,plain["instruction"])
+            with patch.dict(os.environ,{"KESTREL_POST_TOOL_GUARD":"0"}):
+                self.assertNotIn(bridge.POST_TOOL_CONTRACT,bridge.strict_loads(bridge.prompt(body,body["model"]))["instruction"])
+        body={**BODY,"messages":[*BODY["messages"],{"role":"user","content":"new question"}]}
+        wire=bridge.strict_loads(bridge.prompt(body,body["model"]))
+        self.assertNotIn(bridge.POST_TOOL_CONTRACT,wire["instruction"])
+
     def test_persian_answer_with_exterior_format_artifacts(self):
         content="سلام سام، چه ایجنت یا ورک‌فلویی می‌خوای با هم بسازیم؟"
         answer=json.dumps({"content":content,"tool_calls":[]},ensure_ascii=False)
@@ -212,7 +232,8 @@ class BridgeHTTPTests(fixture.OwnedPoolTests):
                 yield StreamChunk(delta="",finish_reason="stop",final_text=v[1])
                 return
             yield StreamChunk(delta=v[:len(v)//2])
-            if getattr(self,"live_gate",None) is not None:
+            if (getattr(self,"live_gate",None) is not None and
+                    getattr(self,"live_gate_on_send",len(self.sent))==len(self.sent)):
                 await self.live_gate.wait()
             yield StreamChunk(delta=v[len(v)//2:])
             yield StreamChunk(delta="",finish_reason="stop")
@@ -613,6 +634,106 @@ class BridgeHTTPTests(fixture.OwnedPoolTests):
         rows=[json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
         self.assertEqual("".join(f["choices"][0]["delta"].get("content","") for f in rows),"hello world")
         self.assertIn("data: [DONE]",raw)
+
+    async def test_post_tool_repair_streams_before_upstream_done(self):
+        self.responses=[CALL]
+        initial=await self.bridge_post({**BODY,"stream":False})
+        result=await initial.json()
+        assistant=result["choices"][0]["message"]
+        tool={"role":"tool","content":"fixture result","tool_call_id":assistant["tool_calls"][0]["id"]}
+        body={**BODY,"messages":[*BODY["messages"],assistant,tool]}
+        expected="متن اصلاح شده و زنده "*30
+        self.responses=["unwrapped answer",'<answer>'+json.dumps({"content":expected,"tool_calls":[]},ensure_ascii=False)+'</answer>']
+        self.live_gate=asyncio.Event()
+        self.live_gate_on_send=3
+        observed=[]
+        try:
+            r=await self.bridge_post(body)
+            async with asyncio.timeout(2):
+                while not observed:
+                    line=await r.content.readline()
+                    if not line:self.fail("SSE ended before live repair content")
+                    if line.startswith(b"data: {"):
+                        frame=json.loads(line[6:])
+                        self.assertNotIn("error",frame)
+                        delta=frame["choices"][0]["delta"]
+                        self.assertNotIn("tool_calls",delta)
+                        if delta.get("content"):observed.append(delta["content"])
+            self.assertFalse(self.live_gate.is_set())
+            self.assertEqual(len(self.sent),3)
+            self.assertLess(len(observed[0]),len(expected))
+        finally:
+            self.live_gate.set()
+        remainder=await r.text()
+        for line in remainder.splitlines():
+            if line.startswith("data: {"):
+                frame=json.loads(line[6:])
+                observed.append(frame["choices"][0]["delta"].get("content",""))
+        self.assertEqual("".join(observed),expected)
+        self.assertIn("data: [DONE]",remainder)
+        self.assertEqual(self.sent[1][:2],self.sent[2][:2])
+        self.assertIn(bridge.POST_TOOL_CONTRACT,self.sent[1][2]["output_contract"])
+        row=self.api._kestrel.samples[-1]
+        self.assertTrue(row["bridge_repair_succeeded"])
+        self.assertGreaterEqual(row["bridge_live_content_frames"],2)
+
+    async def test_live_repair_invalid_after_visible_content_no_third_send(self):
+        self.responses=["unwrapped answer",'{"content":"visible repair text","tool_calls":[INVALID]}']
+        r=await self.bridge_post(BODY)
+        raw=await r.text()
+        frames=[json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        content="".join(f["choices"][0]["delta"].get("content","") for f in frames if "choices" in f)
+        self.assertEqual(content,"visible repair text")
+        self.assertIn("invalid_model_json",raw)
+        self.assertNotIn("[DONE]",raw)
+        self.assertNotIn('"tool_calls":',raw)
+        self.assertEqual(len(self.sent),2)
+
+    async def test_live_repair_tools_remain_validated(self):
+        self.responses=["unwrapped answer",json.dumps({"content":"visible repair","tool_calls":[{"type":"function","function":{
+            "name":"lookup","arguments":{"q":"fixture"}}}]})]
+        r=await self.bridge_post(BODY)
+        raw=await r.text()
+        rows=[json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        self.assertEqual("".join(x["choices"][0]["delta"].get("content","") for x in rows),"visible repair")
+        self.assertEqual(rows[-1]["choices"][0]["finish_reason"],"tool_calls")
+        self.assertEqual(sum(len(x["choices"][0]["delta"].get("tool_calls",[])) for x in rows),1)
+        self.assertIn("data: [DONE]",raw)
+        self.assertEqual(len(self.sent),2)
+
+    async def test_live_repair_disabled_keeps_buffered_delivery(self):
+        self.responses=["bad JSON",ANSWER]
+        with patch.dict(os.environ,{"KESTREL_LIVE_REPAIR":"0"}):
+            r=await self.bridge_post(BODY)
+            raw=await r.text()
+        self.assertIn("fixture answer",raw)
+        self.assertIn("data: [DONE]",raw)
+        self.assertFalse(self.api._kestrel.samples[-1].get("bridge_live_content_frames",0))
+
+    async def test_context_prism_defers_refresh_for_complete_tool_result(self):
+        self.responses=[ANSWER,ANSWER,CALL,ANSWER,ANSWER]
+        messages=[{"role":"user","content":"first"}]
+        for i in range(3):
+            r=await self.bridge_post({**BODY,"messages":messages,"stream":False})
+            result=await r.json()
+            self.assertEqual(r.status,200)
+            assistant=result["choices"][0]["message"]
+            if i<2:messages += [assistant,{"role":"user","content":f"next {i}"}]
+        tool={"role":"tool","content":"fixture","tool_call_id":assistant["tool_calls"][0]["id"]}
+        messages += [assistant,tool]
+        r=await self.bridge_post({**BODY,"messages":messages,"stream":False})
+        result=await r.json()
+        self.assertEqual(r.status,200)
+        request=self.sent[-1][2]["request"]
+        self.assertEqual(request["messages"],[tool])
+        self.assertNotIn("tools",request)
+        self.assertEqual(request["tool_catalog_reference"]["names"],["lookup"])
+        self.assertIn(bridge.POST_TOOL_CONTRACT,self.sent[-1][2]["output_contract"])
+        messages += [result["choices"][0]["message"],{"role":"user","content":"after tool"}]
+        r=await self.bridge_post({**BODY,"messages":messages,"stream":False})
+        self.assertEqual(r.status,200)
+        await r.read()
+        self.assertEqual(self.sent[-1][2]["request"]["tools"],BODY["tools"])
 
     async def test_invalid_after_live_content_never_repairs(self):
         self.responses=['{"content":"partial visible text","tool_calls":[INVALID]}']

@@ -7,7 +7,7 @@ repair user messages. Never rewrite a caller's messages or resubmit them.
 import json
 import os
 
-from .json_bridge import MAX_REPLY, strict_loads
+from .json_bridge import MAX_JSON, strict_loads
 
 PROTOCOLS = frozenset(("kestrel-json-v1", "kestrel-text-v1"))
 
@@ -17,11 +17,34 @@ def mode():
     return value if value in ("audit","strict","off") else "audit"
 
 
+def escape_diagnostics(expected, actual):
+    """Describe the first changed boundary without exposing prompt text."""
+    if not isinstance(expected,str) or not isinstance(actual,str):
+        return {}
+    if max(len(expected),len(actual))>MAX_JSON or expected==actual:
+        return {}
+    first=next((i for i,(left,right) in enumerate(zip(expected,actual))
+                if left!=right),min(len(expected),len(actual)))
+    # The common observed case is a new backslash inserted before an
+    # escaped quote. Do not infer the transformation beyond this boundary.
+    slash=chr(92)
+    start=first-1 if first and expected[first-1]==slash else first
+    kind="other"
+    if expected[start:start+2]==slash+'"':kind="escaped_quote"
+    elif expected[start:start+2]==slash*2:kind="escaped_backslash"
+    elif expected[start:start+2]==slash+"u":kind="unicode_escape"
+    elif expected[start:start+1]==slash:kind="other_escape"
+    added=(actual[first:first+1]==slash and
+           actual[first+1:first+9]==expected[first:first+8])
+    return {"input_guard_first_difference":first,"input_guard_boundary_kind":kind,
+            "input_guard_backslash_inserted":added}
+
+
 def assess(expected, actual):
     """Fixed metadata only; no payload text, values, names or digests."""
     if not isinstance(expected,str) or not isinstance(actual,str):
         return {"input_guard_status":"not_applicable"}
-    if max(len(expected),len(actual))>MAX_REPLY:
+    if max(len(expected),len(actual))>MAX_JSON:
         return {"input_guard_status":"size_limit"}
     try:
         original=strict_loads(expected)

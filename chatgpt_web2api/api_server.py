@@ -829,9 +829,9 @@ class APIServer:
         if not terminal:raise RuntimeError("Response ended without verified completion")
         return "" if oversized else "".join(chunks)
 
-    async def _bridge_repair(self,identity,model,timeout,response):
+    async def _bridge_repair(self,identity,model,timeout,response,*,live_callback=None):
         """One new format-only turn, only after verified completion and same owned chat."""
-        from .json_bridge import BridgeError,REPAIR
+        from .json_bridge import BridgeError,REPAIR,encode_prompt
         from .model_modes import ID_RE
         from .rest_owned_pool import OwnedDriverBrowser
         from urllib.parse import urlparse,parse_qs
@@ -868,11 +868,12 @@ class APIServer:
             trace=active_trace.get()
             if trace is not None:trace["bridge_repair_attempted"]=True
             logger.info("JSON bridge format-only correction started")
-            return await self._bridge_collect(json.dumps(REPAIR,ensure_ascii=False,separators=(",",":")),model,timeout,response,repair=True)
+            return await self._bridge_collect(encode_prompt(REPAIR),model,timeout,response,repair=True,live_callback=live_callback)
 
     async def _bridge_response(self,request,model,text,timeout,body):
         from .json_bridge import (BridgeError, ignored, reply_shape, reply_diagnostics,
-                                  uses_plain_text, parse_error_diagnostics, capture_once, CAPTURE, strict_loads)
+                                  uses_plain_text, parse_error_diagnostics, capture_once, CAPTURE, strict_loads, prompt_encoding,
+                                  post_tool_turn, post_tool_guard_enabled)
         from .model_modes import public_conversation_id
         from . import responses_adapter
         responses_api = responses_adapter.REQUEST_BODY in request
@@ -911,6 +912,7 @@ class APIServer:
                         os.getenv("KESTREL_LIVE_CONTENT", "1") == "1" and
                         fmt["type"] == "text" and choice in (None,"auto","none"))
         projector = ContentStream(plain=plain_text) if live_enabled else None
+        live_attempt = "initial"
         async def write_live_frame(frame):
             wire=("data: "+json.dumps(frame,ensure_ascii=True)+"\n\n").encode()
             async with stage_deadline("stream_write",10):
@@ -926,7 +928,7 @@ class APIServer:
         async def live_content(delta, *, replacement=False):
             if replacement:
                 content = projector.rebase(delta)
-                audit_event("delta_guard_revision",raw_chars=len(delta),emitted_chars=len(projector.emitted),
+                audit_event("delta_guard_revision",attempt=live_attempt,raw_chars=len(delta),emitted_chars=len(projector.emitted),
                             new_chars=len(content),revision=projector.revisions,
                             projection_frozen=projector.disabled,reason=projector.fallback_reason)
             else:
@@ -941,12 +943,12 @@ class APIServer:
             projector.emitted += content
             projector.frames += 1
             if os.getenv("KESTREL_CLIENT_TRACE","1")=="1":
-                audit_event("client_trace_frame",frame=projector.frames,chars=len(content),
+                audit_event("client_trace_frame",attempt=live_attempt,frame=projector.frames,chars=len(content),
                             write_started_ns=frame_started,write_completed_ns=frame_written,
                             write_ms=round((frame_written-frame_started)/1e6,3))
             if projector.frames == 1:
                 mark("client_first_content")
-                audit_event("live_content_first",chars=len(content),wrapper=projector.wrapper)
+                audit_event("live_content_first",attempt=live_attempt,chars=len(content),wrapper=projector.wrapper)
             trace = active_trace.get()
             if trace is not None:
                 trace["bridge_live_content_chars"] = len(projector.emitted)
@@ -954,11 +956,16 @@ class APIServer:
         raw = initial_reply = None
         trace = active_trace.get()
         shape = (trace or {}).get("request_shape", {})
+        catalog_reference = request.get("kestrel_tool_catalog_reference") or {}
+        post_tool = post_tool_guard_enabled() and post_tool_turn(body["messages"]) and not plain_text
         audit_event("browser_input", model=model, stream=bool(response is not None),
                     message_count=shape.get("message_count"), role_counts=shape.get("role_counts"),
                     tool_count=shape.get("tool_count", 0), input_chars=len(text),
                     continuation=bool(request.get("kestrel_history_match")),
-                    tool_catalog_reused=bool(request.get("kestrel_tool_catalog_reference")), live_content_enabled=live_enabled)
+                    tool_catalog_reused=bool(catalog_reference),
+                    tool_catalog_reuses=catalog_reference.get("reuse_count",0),
+                    catalog_refresh_deferred=bool(catalog_reference.get("refresh_deferred_for_tool_result")),
+                    post_tool_guard=post_tool,live_content_enabled=live_enabled, prompt_encoding_policy=prompt_encoding())
         try:
             raw=await self._bridge_collect(text,model,timeout,response,live_callback=live_content if live_enabled else None)
             initial_reply = raw
@@ -1002,15 +1009,27 @@ class APIServer:
                     raise
                 try:
                     raw = None
-                    raw=await self._bridge_repair(identity,model,timeout,response)
+                    live_repair = (projector is not None and not projector.emitted
+                                   and os.getenv("KESTREL_LIVE_REPAIR","1")=="1")
+                    if live_repair:
+                        # Initial attempt emitted no client text. Discard its
+                        # provisional parser state, not the verified history.
+                        projector = ContentStream(plain=False)
+                        live_attempt = "repair"
+                    audit_event("live_repair_start",enabled=live_repair)
+                    raw=await self._bridge_repair(identity,model,timeout,response,
+                                                  live_callback=live_content if live_repair else None)
                     shape=reply_shape(raw)
                     if trace is not None:trace["bridge_repair_reply_shape"]=shape
                     audit_event("reply_shape",attempt="repair",**reply_diagnostics(raw))
-                    message,finish=guarded_parse_reply(raw,body,attempt="repair")
+                    message,finish=guarded_parse_reply(raw,body,attempt="repair",emitted=projector.emitted if projector else "")
                 except BridgeError as repair_error:
                     if trace is not None:trace["bridge_failure_reason"]=repair_error.reason
                     audit_event("json_validation",attempt="repair",outcome="failed",reason=repair_error.reason,
                                 **parse_error_diagnostics(repair_error))
+                    if projector is not None and projector.emitted:
+                        audit_event("live_content_aborted",attempt="repair",reason=repair_error.reason,
+                                    chars=len(projector.emitted))
                     if trace is not None and (CAPTURE / "capture-next-failure").is_file():
                         try:
                             capture_once({
@@ -1035,7 +1054,7 @@ class APIServer:
                             revisions=projector.revisions)
                 raise
             if projector is not None:
-                audit_event("live_content_complete",frames=projector.frames,chars=len(projector.emitted),
+                audit_event("live_content_complete",attempt=live_attempt,frames=projector.frames,chars=len(projector.emitted),
                             buffered_chars=len(remaining_content or ""),wrapper=projector.wrapper,
                             raw_revisions=projector.revisions,fallback_reason=projector.fallback_reason or
                                 ("no_content_prefix" if not projector.started else None) or

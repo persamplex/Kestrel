@@ -76,13 +76,21 @@ def normalize_syntax(text):
 
 def _unwrap(raw):
     s, _ = bridge.reply_boundary(raw)
+    edits=Counter()
     wrapper = bridge.FENCE.fullmatch(s)
     if wrapper is not None:
-        return wrapper.group(1).strip(bridge.EXTERIOR)
+        return wrapper.group(1).strip(bridge.EXTERIOR), edits
     wrapper = bridge.ENVELOPE_TAG.fullmatch(s)
+    # A single duplicated opening angle bracket was observed in real
+    # responses. Only strip it when the rest is one complete, matching,
+    # allowlisted wrapper. Never scan arbitrary prose or nested wrappers.
+    if wrapper is None and s.startswith("<<") and not s.startswith("<<<"):
+        wrapper = bridge.ENVELOPE_TAG.fullmatch(s[1:])
+        if wrapper is not None:
+            edits["extra_wrapper_opener"]=1
     if wrapper is not None:
-        return wrapper.group("body").strip(bridge.EXTERIOR)
-    return s
+        return wrapper.group("body").strip(bridge.EXTERIOR), edits
+    return s, edits
 
 
 # A complete, independently strict object followed ONLY by redundant
@@ -130,7 +138,11 @@ def repair(raw, body, original, *, emitted=""):
             not isinstance(raw, str) or len(raw) > bridge.MAX_REPLY):
         raise original
     try:
-        envelope, edits = _strict_or_normalized(_unwrap(raw), allow_suffix=True)
+        unwrapped, wrapper_edits = _unwrap(raw)
+        envelope, edits = _strict_or_normalized(unwrapped, allow_suffix=True)
+        edits.update(wrapper_edits)
+        if sum(edits.values()) > MAX_EDITS:
+            raise original
         if not isinstance(envelope, dict):
             raise original
         calls = envelope.get("tool_calls", [])

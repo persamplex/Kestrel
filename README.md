@@ -75,6 +75,10 @@ Client-executed function tools are supported. The client owns execution and retu
 
 ## Architecture
 
+[![Kestrel request tree overview](docs/assets/request-tree-overview.svg)](docs/assets/request-tree.svg)
+
+**[Full vector request tree (SVG)](docs/assets/request-tree.svg)** · **[Persian function-by-function guide](docs/request-tree.fa.md)**
+
 ```mermaid
 flowchart TD
     Client["Forge · OpenCode · SDK"] --> API["Authenticated API and request validation"]

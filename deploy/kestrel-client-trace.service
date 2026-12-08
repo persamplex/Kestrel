@@ -1,12 +1,13 @@
 [Unit]
-Description=Kestrel passive SSE arrival trace for OpenCode
+Description=Kestrel passive SSE arrival trace for selected client
 After=docker.service
 Requires=docker.service
 
 [Service]
 Type=simple
+Environment=KESTREL_TRACE_CONTAINER=opencode KESTREL_TRACE_INTERFACE=eth0
 EnvironmentFile=/etc/default/kestrel-client-trace
-ExecStart=/usr/bin/python3 /opt/kestrel-client-trace/client_trace.py --container opencode --server ${KESTREL_TRACE_SERVER} --port ${KESTREL_TRACE_PORT}
+ExecStart=/usr/bin/python3 /opt/kestrel-client-trace/client_trace.py --container ${KESTREL_TRACE_CONTAINER} --interface ${KESTREL_TRACE_INTERFACE} --server ${KESTREL_TRACE_SERVER} --port ${KESTREL_TRACE_PORT}
 Restart=on-failure
 RestartSec=3
 KillMode=control-group

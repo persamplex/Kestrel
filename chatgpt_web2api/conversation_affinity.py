@@ -3,6 +3,7 @@ from collections import OrderedDict
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import time
 
@@ -12,6 +13,9 @@ from .json_bridge import normalize_messages
 class ContextPrism:
     """Exact, scoped fingerprints for optional repeated catalog compaction."""
     MAX_REUSES = 2
+    # One extra reuse only at a verified tool-result boundary. The following
+    # turn must refresh, even if it is another tool result.
+    MAX_POST_TOOL_REUSES = MAX_REUSES + 1
 
     @staticmethod
     def catalog(body):
@@ -66,10 +70,21 @@ class ConversationHistory:
         key = self.key(scope, messages[:match[1]])
         saved = self.catalogs.get(key)
         digest = ContextPrism.catalog(body)
-        if not digest or not saved or saved[0] != digest or saved[1] >= ContextPrism.MAX_REUSES:
+        if not digest or not saved or saved[0] != digest:
             return None
-        return {"sha256": digest, "names": [t["function"]["name"] for t in body["tools"]],
-                "reuse_count": saved[1] + 1}
+        # match() already binds all tool IDs to the exact scoped prior reply.
+        # Only a complete tool-only suffix can defer a scheduled refresh.
+        suffix = messages[match[1]:]
+        post_tool = (os.getenv("KESTREL_POST_TOOL_GUARD","1")=="1"
+                     and bool(suffix) and all(m["role"]=="tool" for m in suffix))
+        limit = ContextPrism.MAX_POST_TOOL_REUSES if post_tool else ContextPrism.MAX_REUSES
+        if saved[1] >= limit:
+            return None
+        reference={"sha256": digest, "names": [t["function"]["name"] for t in body["tools"]],
+                   "reuse_count": saved[1] + 1}
+        if post_tool and saved[1]>=ContextPrism.MAX_REUSES:
+            reference["refresh_deferred_for_tool_result"]=True
+        return reference
 
     def forget(self, cid):
         for key in [key for key, (saved, _) in self.entries.items() if saved == cid]:

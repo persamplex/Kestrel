@@ -58,3 +58,18 @@ class ClientTraceTests(unittest.TestCase):
         s=HTTPStream(self.emit)
         s.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"+HEADER+chunk(event(b"[DONE]"))+b"0\r\n\r\n",11)
         self.assertEqual([r[0] for r in self.rows],["headers","done"])
+
+    def test_responses_api_frames_are_classified(self):
+        stream=HTTPStream(self.emit)
+        frames=[
+            {"type":"response.output_text.delta","delta":"سلام"},
+            {"type":"response.function_call_arguments.delta","delta":"private arguments"},
+            {"type":"response.output_text.done","text":"سلام"},
+            {"type":"response.completed","response":{"private":"value"}},
+        ]
+        stream.feed(HEADER+b"".join(chunk(event(x)) for x in frames)+b"0\r\n\r\n",11)
+        self.assertEqual([x[1].get("kind") for x in self.rows],[None,"content","tools","metadata","finish",None])
+        self.assertEqual(self.rows[1][1]["chars"],4)
+        self.assertEqual(self.rows[-1][1]["content_frames"],1)
+        self.assertEqual(self.rows[-1][0],"done")
+        self.assertNotIn("private",json.dumps(self.rows))

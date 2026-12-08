@@ -524,11 +524,13 @@ class IdentityListener:
             # InputGuard checks the original protocol without the editor's
             # Unicode/whitespace normalization. Do not repair or silently
             # reinterpret altered caller data.
-            from .input_guard import assess, mode
+            from .input_guard import assess, mode, escape_diagnostics
             input_mode=mode()
             integrity={"input_guard_status":"exact"} if body_text==scope.expected_raw_text else {}
             if not integrity and input_mode!="off":
                 integrity=assess(scope.expected_raw_text,body_text)
+                if integrity.get("input_guard_status") in ("invalid_json","changed_json"):
+                    integrity.update(escape_diagnostics(scope.expected_raw_text,body_text))
             scope.send_trace.update(input_guard_mode=input_mode,**integrity)
             state=integrity.get("input_guard_status")
             if input_mode=="strict" and state in ("invalid_json","changed_json","size_limit"):

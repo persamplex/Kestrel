@@ -34,9 +34,14 @@ def content_start(probe):
         text = text[m.end():].lstrip(EXTERIOR)
     shape = "json_label" if labelled else "object"
     wrapper = _TAG_OPEN.match(text)
+    extra_opener=0
+    if wrapper is None and text.startswith("<<") and os.getenv("KESTREL_STREAM_GUARD","1")=="1":
+        wrapper = _TAG_OPEN.match(text[1:])
+        if wrapper is not None:
+            extra_opener=1
     if wrapper:
-        shape = "tagged_json"
-        text = text[wrapper.end():].lstrip(EXTERIOR)
+        shape = "tagged_json_repair" if extra_opener else "tagged_json"
+        text = text[extra_opener+wrapper.end():].lstrip(EXTERIOR)
     else:
         wrapper = _FENCE_OPEN.match(text)
         if wrapper:

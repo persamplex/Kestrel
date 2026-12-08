@@ -1,4 +1,4 @@
-"""Passive HTTP/SSE metadata trace at the OpenCode container ingress.
+"""Passive HTTP/SSE metadata trace at a selected client container ingress.
 
 Only server-to-client packets are selected. Packet contents are transient in
 memory; never log headers, bodies, credentials, text, tool names or arguments.
@@ -48,19 +48,24 @@ class HTTPStream:
             if not isinstance(frame,dict):return
             choices=frame.get("choices") or []
             choice=choices[0] if choices and isinstance(choices[0],dict) else {}
-            delta=choice.get("delta") or {}
-            content=delta.get("content")
+            delta=choice.get("delta")
+            delta=delta if isinstance(delta,dict) else {}
+            event_type=frame.get("type")
+            content=frame.get("delta") if event_type=="response.output_text.delta" else delta.get("content")
             n=len(content) if isinstance(content,str) else 0
             self.frames+=1
             if n:
                 self.content_frames+=1
                 kind="content"
-            elif "error" in frame:kind="error"
-            elif delta.get("tool_calls"):kind="tools"
-            elif choice.get("finish_reason"):kind="finish"
+            elif "error" in frame or event_type in ("error","response.failed","response.incomplete"):kind="error"
+            elif delta.get("tool_calls") or event_type=="response.function_call_arguments.delta":kind="tools"
+            elif choice.get("finish_reason") or event_type=="response.completed":kind="finish"
             else:kind="metadata"
             self.emit("frame",request_id=self.request_id,arrival_ns=ts,frame=self.frames,
                       kind=kind,content_frame=self.content_frames,chars=n,wire_bytes=len(data))
+            if event_type=="response.completed":
+                self.emit("done",request_id=self.request_id,arrival_ns=ts,
+                          content_frames=self.content_frames,frames=self.frames)
         except (ValueError,TypeError,AttributeError,RecursionError,IndexError):
             self.emit("invalid_frame",request_id=self.request_id,arrival_ns=ts)
 
@@ -233,7 +238,8 @@ def run_pcap(f):
 
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument("--container",default="opencode")
+    p.add_argument("--container",required=True,help="Explicit client container to observe")
+    p.add_argument("--interface",default="eth0")
     p.add_argument("--server",required=True)
     p.add_argument("--port",type=int,required=True)
     a=p.parse_args()
@@ -242,7 +248,7 @@ def main():
     if not 1<=a.port<=65535:raise ValueError("invalid port")
     pid=int(subprocess.check_output(["docker","inspect","-f","{{.State.Pid}}",a.container]))
     if pid<=0:raise ValueError("container stopped")
-    cmd=["nsenter","-t",str(pid),"-n","tcpdump","-i","eth0","-y","EN10MB","-n","-U","-s","0","-w","-",
+    cmd=["nsenter","-t",str(pid),"-n","tcpdump","-i",a.interface,"-y","EN10MB","-n","-U","-s","0","-w","-",
          "ip","and","tcp","and","src","host",ip,"and","src","port",str(a.port)]
     with subprocess.Popen(cmd,stdout=subprocess.PIPE) as proc:
         log("capture_started",container=a.container,port=a.port)

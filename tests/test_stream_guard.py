@@ -132,3 +132,31 @@ class StreamGuardTests(unittest.TestCase):
             self.assertEqual(bridge.parse_error_diagnostics(e)["json_error_kind"],"missing_comma_or_quote")
         else:
             self.fail("expected JSON error")
+
+    def test_single_duplicate_wrapper_opener(self):
+        raw=json.dumps(envelope({"q":"literal <answer>"}))
+        for tag in ("answer","escape","JSON"):
+            wrapped="<<"+tag+">"+raw+"</"+tag+">"
+            with self.subTest(tag=tag):
+                with self.assertRaises(bridge.BridgeError):
+                    bridge.parse_reply(wrapped,BODY)
+                msg,finish=guard.parse_reply(wrapped,BODY,emitted="vis")
+                self.assertEqual(finish,"tool_calls")
+                self.assertEqual(msg["content"],"visible")
+                self.assertEqual(json.loads(msg["tool_calls"][0]["function"]["arguments"]),{"q":"literal <answer>"})
+                p=ContentStream()
+                for char in wrapped:
+                    p.emitted+=p.feed(char)
+                self.assertEqual(p.emitted,"visible")
+                self.assertEqual(p.wrapper,"tagged_json_repair")
+                self.assertEqual(p.remaining(msg["content"]),"")
+        for bad in ("<<<answer>"+raw+"</answer>","<<answer>"+raw+"</result>",
+                    "<<unknown>"+raw+"</unknown>","prefix <<answer>"+raw+"</answer>",
+                    "<<answer>"+raw+raw+"</answer>"):
+            with self.subTest(bad=bad),self.assertRaises(bridge.BridgeError):
+                guard.parse_reply(bad,BODY)
+        with patch.dict(os.environ,{"KESTREL_STREAM_GUARD":"0"}):
+            wrapped="<<answer>"+raw+"</answer>"
+            p=ContentStream()
+            self.assertEqual(p.feed(wrapped),"")
+            with self.assertRaises(bridge.BridgeError):guard.parse_reply(wrapped,BODY)
