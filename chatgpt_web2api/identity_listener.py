@@ -88,6 +88,7 @@ class CaptureScope:
         self._listener = listener
         self.expected_text_hash = expected_text_hash
         self.expected_text = normalize_sent_text(expected_text) if expected_text is not None else None
+        self.expected_raw_text = expected_text
         self.conversation_id = conversation_id
         self.target_id = target_id
         self.send_sequence_id = send_sequence_id
@@ -520,6 +521,22 @@ class IdentityListener:
                 return
             matched = hash_sent_text(body_text) == scope.expected_text_hash
             scope.send_trace.mark('hash_end')
+            # InputGuard checks the original protocol without the editor's
+            # Unicode/whitespace normalization. Do not repair or silently
+            # reinterpret altered caller data.
+            from .input_guard import assess, mode
+            input_mode=mode()
+            integrity={"input_guard_status":"exact"} if body_text==scope.expected_raw_text else {}
+            if not integrity and input_mode!="off":
+                integrity=assess(scope.expected_raw_text,body_text)
+            scope.send_trace.update(input_guard_mode=input_mode,**integrity)
+            state=integrity.get("input_guard_status")
+            if input_mode=="strict" and state in ("invalid_json","changed_json","size_limit"):
+                scope.capture_reason="input_guard_"+state
+                scope._resolve(CaptureResult(reason=scope.capture_reason,request_id=request_id))
+                return
+            # Keep the existing scoped HTTP-accepted fallback in audit mode.
+            # A diagnostic classification never weakens network identity.
             scope.send_trace.update(hash_match=matched, post_text_chars=len(body_text),
                 post_text_parts=sum(isinstance(p,str) for p in parts),post_text_bytes=len(body_text.encode("utf-8")))
             if not matched:

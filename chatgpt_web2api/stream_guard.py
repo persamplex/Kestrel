@@ -29,6 +29,7 @@ def normalize_syntax(text):
     changes = Counter()
     quoted = escaped = False
     previous = ""
+    depth = 0
     for i, c in enumerate(text):
         if quoted:
             if escaped:
@@ -54,7 +55,7 @@ def normalize_syntax(text):
             j = i + 1
             while j < len(text) and text[j] in _WHITESPACE:
                 j += 1
-            if (previous and previous not in "{[,:" and
+            if (depth > 0 and previous and previous not in "{[,:" and
                     j < len(text) and text[j] in "]}"):
                 changes["trailing_comma"] += 1
             else:
@@ -62,6 +63,8 @@ def normalize_syntax(text):
                 previous = c
         else:
             out.append(c)
+            if c in "{[":depth += 1
+            elif c in "}]":depth -= 1
             if c not in _WHITESPACE:
                 previous = c
         if sum(changes.values()) > MAX_EDITS:
@@ -82,14 +85,42 @@ def _unwrap(raw):
     return s
 
 
-def _strict_or_normalized(text):
+# A complete, independently strict object followed ONLY by redundant
+# closing delimiters is recoverable. Never drop prose, another JSON value,
+# an opening delimiter, or any part of a tool argument.
+_MAX_EXTRA_CLOSERS = 4
+
+
+def _load_object_with_suffix(text, *, allow_suffix=False):
     try:
         return bridge.strict_loads(text), Counter()
+    except json.JSONDecodeError as exc:
+        if not allow_suffix or exc.msg != "Extra data":
+            raise
+        prefix = text[:exc.pos].rstrip(_WHITESPACE)
+        suffix = text[len(prefix):]
+        closers = suffix.translate(str.maketrans("", "", _WHITESPACE))
+        if (len(suffix) > 32 or not 1 <= len(closers) <= _MAX_EXTRA_CLOSERS
+                or any(c not in "]}" for c in closers)):
+            raise
+        candidate = bridge.strict_loads(prefix)
+        if not isinstance(candidate, dict):
+            raise
+        return candidate, Counter({"extra_closing_delimiter": len(closers)})
+
+
+def _strict_or_normalized(text, *, allow_suffix=False):
+    try:
+        return _load_object_with_suffix(text, allow_suffix=allow_suffix)
     except json.JSONDecodeError:
         fixed, edits = normalize_syntax(text)
         if not edits:
             raise
-        return bridge.strict_loads(fixed), edits
+        obj, suffix_edits = _load_object_with_suffix(fixed, allow_suffix=allow_suffix)
+        edits.update(suffix_edits)
+        if sum(edits.values()) > MAX_EDITS:
+            raise ValueError("repair budget exceeded")
+        return obj, edits
 
 
 def repair(raw, body, original, *, emitted=""):
@@ -99,7 +130,7 @@ def repair(raw, body, original, *, emitted=""):
             not isinstance(raw, str) or len(raw) > bridge.MAX_REPLY):
         raise original
     try:
-        envelope, edits = _strict_or_normalized(_unwrap(raw))
+        envelope, edits = _strict_or_normalized(_unwrap(raw), allow_suffix=True)
         if not isinstance(envelope, dict):
             raise original
         calls = envelope.get("tool_calls", [])
@@ -121,7 +152,7 @@ def repair(raw, body, original, *, emitted=""):
             raise bridge.BridgeError("Live content differs from verified final reply")
         fixed = json.dumps(envelope, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
     except (ValueError, RecursionError, TypeError):
-        raise original from None
+        raise original from original.__cause__
     # The same strict schema, tool choice, name, arguments, refusal and
     # structured content checks apply to repaired replies as to normal replies.
     message, finish = bridge.parse_reply(fixed, body)

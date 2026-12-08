@@ -48,9 +48,11 @@ def send_report(value):
             out[key] = value[key]
     if value.get("method") in ("existing-draft", "chunked-insert", "dom-mutation", "fast-dom"):
         out["method"] = value["method"]
-    for key in ("mutationMs", "insertMs", "clickMs", "elapsedMs", "characters"):
+    for key in ("mutationMs", "insertMs", "clickMs", "elapsedMs", "characters", "inputGuardDraftMs"):
         if type(value.get(key)) in (int, float) and 0 <= value[key] <= 10**8:
             out[key] = value[key]
+    if type(value.get("inputGuardMatched")) is bool:
+        out["inputGuardMatched"]=value["inputGuardMatched"]
     if value.get("version") == "8.0.0":
         out["version"] = "8.0.0"
     return out

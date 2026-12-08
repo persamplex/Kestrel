@@ -80,6 +80,51 @@ class StreamGuardTests(unittest.TestCase):
             with self.assertRaises(bridge.BridgeError):
                 guard.parse_reply(raw,BODY)
 
+    def test_extra_closing_delimiters_after_complete_envelope(self):
+        for suffix in ("}", "}}", "]}", " }\n] ", "}}}}"):
+            for wrapper in ("", "answer", "escape"):
+                with self.subTest(suffix=suffix,wrapper=wrapper):
+                    raw=json.dumps(envelope({"q":"literal } ] }"}))+suffix
+                    if wrapper:
+                        raw="<"+wrapper+">"+raw+"</"+wrapper+">"
+                    m,finish=guard.parse_reply(raw,BODY,emitted="vis")
+                    self.assertEqual(finish,"tool_calls")
+                    self.assertEqual(m["content"],"visible")
+                    self.assertEqual(json.loads(m["tool_calls"][0]["function"]["arguments"]),{"q":"literal } ] }"})
+
+    def test_extra_closing_delimiters_combined_repair(self):
+        raw=json.dumps(envelope('{"q":"a",}'))[:-1]+",}]}"
+        m,finish=guard.parse_reply(raw,BODY,emitted="visible")
+        self.assertEqual(finish,"tool_calls")
+        self.assertEqual(json.loads(m["tool_calls"][0]["function"]["arguments"]),{"q":"a"})
+
+    def test_extra_data_never_guesses_or_drops_values(self):
+        raw=json.dumps(envelope({"q":"a"}))
+        for suffix in ('{}','[]',' null',' true',' 1','"text"',' extra',',}',']x}','}}}}}', ' '*33+'}'):
+            with self.subTest(suffix=suffix),self.assertRaises(bridge.BridgeError):
+                guard.parse_reply(raw+suffix,BODY)
+        for reply,body,emitted in (
+            (envelope({"q":"a"},name="unknown"),BODY,""),
+            (envelope({"q":1}),BODY,""),
+            (envelope({"q":"a"}),{**BODY,"tool_choice":"none"},""),
+            (envelope({"q":"a"}),BODY,"different"),
+            (envelope('{"q":"a"}}'),BODY,""),
+        ):
+            with self.subTest(reply=reply),self.assertRaises(bridge.BridgeError):
+                guard.parse_reply(json.dumps(reply)+"}}",body,emitted=emitted)
+        with self.assertRaises(bridge.BridgeError):
+            guard.parse_reply('{"content":"a","content":"b","tool_calls":[]}}}',BODY)
+
+    def test_extra_data_diagnostics_no_raw_suffix(self):
+        raw=json.dumps(envelope({"q":"a"}))
+        for suffix,kind in (("}}","closing_delimiters"),("sensitive secret","other")):
+            with self.assertRaises(bridge.BridgeError) as cm:
+                bridge.parse_reply(raw+suffix,BODY)
+            d=bridge.parse_error_diagnostics(cm.exception)
+            self.assertEqual(d["json_extra_chars"],len(suffix))
+            self.assertEqual(d["json_extra_kind"],kind)
+            self.assertNotIn("sensitive",json.dumps(d))
+
     def test_error_kind(self):
         try:
             bridge.parse_reply('{"content":"one" "tool_calls":[]}',BODY)

@@ -204,6 +204,9 @@ class BridgeHTTPTests(fixture.OwnedPoolTests):
             v=self.responses.pop(0)
             if isinstance(v,Exception):raise v
             mark("submitted")
+            if isinstance(v,list):
+                for chunk in v:yield chunk
+                return
             if isinstance(v,tuple):
                 yield StreamChunk(delta=v[0])
                 yield StreamChunk(delta="",finish_reason="stop",final_text=v[1])
@@ -437,6 +440,56 @@ class BridgeHTTPTests(fixture.OwnedPoolTests):
         self.assertEqual("".join(observed),"a"*100)
         self.assertIn("data: [DONE]",raw)
 
+    async def test_tagged_content_arrives_before_upstream_done(self):
+        await self.check_wrapped_stream("<answer>","</answer>")
+
+    async def test_escape_content_arrives_before_upstream_done(self):
+        await self.check_wrapped_stream("<escape>","</escape>")
+
+    async def test_fenced_content_arrives_before_upstream_done(self):
+        fence=chr(96)*3
+        await self.check_wrapped_stream(fence+"json\n","\n"+fence)
+
+    async def test_labelled_content_arrives_before_upstream_done(self):
+        await self.check_wrapped_stream("\ufeffJSON: ","")
+
+    async def check_wrapped_stream(self,prefix,suffix):
+        expected="متن فارسی با استریم "*12
+        raw=json.dumps({"content":expected,"tool_calls":[]},ensure_ascii=False)
+        self.live_gate=asyncio.Event()
+        self.responses=[prefix+raw+suffix]
+        observed=[]
+        try:
+            r=await self.bridge_post(BODY)
+            async with asyncio.timeout(2):
+                while not observed:
+                    line=await r.content.readline()
+                    if not line:self.fail("SSE ended before content")
+                    if line.startswith(b"data: {"):
+                        frame=json.loads(line[6:])
+                        value=frame["choices"][0]["delta"].get("content")
+                        if value:observed.append(value)
+            self.assertFalse(self.live_gate.is_set())
+            self.assertLess(len(observed[0]),len(expected))
+        finally:
+            self.live_gate.set()
+        remaining=await r.text()
+        for line in remaining.splitlines():
+            if line.startswith("data: {"):
+                frame=json.loads(line[6:])
+                value=frame["choices"][0]["delta"].get("content")
+                if value:observed.append(value)
+        self.assertEqual("".join(observed),expected)
+        self.assertIn("data: [DONE]",remaining)
+
+    async def test_wrapped_invalid_suffix_never_reports_success(self):
+        self.responses=['<answer>'+json.dumps({"content":"partial text "*20,"tool_calls":[]})+'</output>']
+        r=await self.bridge_post(BODY)
+        raw=await r.text()
+        self.assertIn("invalid_model_json",raw)
+        self.assertNotIn("data: [DONE]",raw)
+        self.assertEqual(len(self.sent),1)
+
     async def test_stream_guard_repairs_tools_without_replaying_live_content(self):
         expected="متن زنده بدون تکرار"
         reply={"content":expected,"tool_calls":[{"type":"function","function":{"name":"lookup","arguments":"{\"q\":\"fixture\",}"}}]}
@@ -455,6 +508,111 @@ class BridgeHTTPTests(fixture.OwnedPoolTests):
         trace=self.api._kestrel.samples[-1]
         self.assertEqual(trace["stream_guard_attempts"][0]["outcome"],"repaired")
         self.assertFalse(trace.get("bridge_repair_attempted",False))
+
+    async def test_stream_guard_recovers_extra_closers_after_live_tool_reply(self):
+        expected="متن زنده و فراخوانی ابزار "*12
+        reply={"content":expected,"tool_calls":[{"type":"function","function":{
+            "name":"lookup","arguments":{"q":"fixture"}}}]}
+        raw=json.dumps(reply,ensure_ascii=False,separators=(",",":"))
+        reply["content"]+="x"*(2096-len(raw))
+        expected=reply["content"]
+        raw=json.dumps(reply,ensure_ascii=False,separators=(",",":"))+"}}"
+        self.assertEqual(len(raw),2098)
+        self.responses=[raw]
+        self.live_gate=asyncio.Event()
+        observed=[]
+        try:
+            r=await self.bridge_post(BODY)
+            async with asyncio.timeout(2):
+                while not observed:
+                    line=await r.content.readline()
+                    if not line:self.fail("SSE ended before content")
+                    if line.startswith(b"data: {"):
+                        frame=json.loads(line[6:])
+                        delta=frame["choices"][0]["delta"]
+                        self.assertNotIn("tool_calls",delta)
+                        if delta.get("content"):observed.append(delta["content"])
+            self.assertFalse(self.live_gate.is_set())
+        finally:
+            self.live_gate.set()
+        remainder=await r.text()
+        frames=[json.loads(line[6:]) for line in remainder.splitlines() if line.startswith("data: {")]
+        observed.extend(f["choices"][0]["delta"].get("content","") for f in frames)
+        self.assertEqual("".join(observed),expected)
+        calls=[c for f in frames for c in f["choices"][0]["delta"].get("tool_calls",[])]
+        self.assertEqual(len(calls),1)
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]),{"q":"fixture"})
+        self.assertEqual(frames[-1]["choices"][0]["finish_reason"],"tool_calls")
+        self.assertIn("data: [DONE]",remainder)
+        self.assertEqual(len(self.sent),1)
+        report=self.api._kestrel.samples[-1]["stream_guard_attempts"][0]
+        self.assertEqual(report["json_error_offset"],2096)
+        self.assertEqual(report["edits"],{"extra_closing_delimiter":2})
+
+    async def test_stream_guard_rejects_second_object_after_live_tool_reply(self):
+        reply={"content":"visible "*30,"tool_calls":[{"type":"function","function":{
+            "name":"lookup","arguments":{"q":"fixture"}}}]}
+        self.responses=[json.dumps(reply)+json.dumps({"content":"other","tool_calls":[]})]
+        r=await self.bridge_post(BODY)
+        raw=await r.text()
+        self.assertIn("invalid_model_json",raw)
+        self.assertNotIn("data: [DONE]",raw)
+        self.assertNotIn('"tool_calls":',raw)
+        self.assertEqual(len(self.sent),1)
+
+    async def test_delta_guard_rewrites_before_visible_content(self):
+        reply={"content":"hello world","tool_calls":[{"type":"function","function":{
+            "name":"lookup","arguments":{"q":"fixture"}}}]}
+        final=json.dumps(reply)
+        self.responses=[[StreamChunk(delta='{"'),StreamChunk(delta=final[:22],replace_snapshot=True),
+                         StreamChunk(delta=final[22:]),StreamChunk(delta="",finish_reason="stop",final_text=final)]]
+        r=await self.bridge_post(BODY)
+        raw=await r.text()
+        rows=[json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        content="".join(f["choices"][0]["delta"].get("content","") for f in rows)
+        self.assertEqual(content,"hello world")
+        self.assertEqual(rows[-1]["choices"][0]["finish_reason"],"tool_calls")
+        self.assertIn("data: [DONE]",raw)
+        self.assertEqual(len(self.sent),1)
+        self.assertEqual(self.api._kestrel.samples[-1]["bridge_attempts"][0]["raw_revisions"],1)
+
+    async def test_delta_guard_compatible_rewrite_no_duplicate_content(self):
+        final='<answer>{"content":"hello world!","tool_calls":[]}</answer>'
+        self.responses=[[StreamChunk(delta='{"content":"hello'),
+                         StreamChunk(delta='<answer>{"content":"hello world',replace_snapshot=True),
+                         StreamChunk(delta='!","tool_calls":[]}</answer>'),
+                         StreamChunk(delta="",finish_reason="stop",final_text=final)]]
+        r=await self.bridge_post(BODY)
+        raw=await r.text()
+        rows=[json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        pieces=[f["choices"][0]["delta"]["content"] for f in rows if f["choices"][0]["delta"].get("content")]
+        self.assertEqual(pieces,["hello"," world","!"])
+        self.assertIn("data: [DONE]",raw)
+        self.assertEqual(len(self.sent),1)
+
+    async def test_delta_guard_final_conflict_no_tool_call_or_done(self):
+        final=json.dumps({"content":"different","tool_calls":[{"type":"function","function":{
+            "name":"lookup","arguments":{"q":"fixture"}}}]})
+        self.responses=[[StreamChunk(delta='{"content":"hello'),
+                         StreamChunk(delta=final,replace_snapshot=True),
+                         StreamChunk(delta="",finish_reason="stop",final_text=final)]]
+        r=await self.bridge_post(BODY)
+        raw=await r.text()
+        self.assertIn("hello",raw)
+        self.assertNotIn("different",raw)
+        self.assertNotIn('"tool_calls":',raw)
+        self.assertNotIn("data: [DONE]",raw)
+        self.assertEqual(len(self.sent),1)
+        self.assertEqual(self.api._kestrel.samples[-1]["bridge_failure_reason"],"live_content_changed")
+
+    async def test_delta_guard_terminal_only_rewrite_matches_visible_prefix(self):
+        final='<escape>{"content":"hello world","tool_calls":[]}</escape>'
+        self.responses=[('{"content":"hello',final)]
+        r=await self.bridge_post(BODY)
+        raw=await r.text()
+        rows=[json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        self.assertEqual("".join(f["choices"][0]["delta"].get("content","") for f in rows),"hello world")
+        self.assertIn("data: [DONE]",raw)
 
     async def test_invalid_after_live_content_never_repairs(self):
         self.responses=['{"content":"partial visible text","tool_calls":[INVALID]}']

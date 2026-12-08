@@ -791,14 +791,21 @@ class APIServer:
         iterator=self._stream_keepalive(response,source) if response is not None else source
         try:
             async for chunk in iterator:
-                if chunk.delta:
-                    mark("first_content")
-                    mark("last_content",replace=True)
+                replacement = getattr(chunk,"replace_snapshot",False)
+                if replacement:
+                    # Raw provisional history is superseded, not appended.
+                    # Never treat this as a second upstream submission.
+                    chunks=[];size=0;oversized=False
+                    attempt["raw_revisions"]=attempt.get("raw_revisions",0)+1
+                if chunk.delta or replacement:
+                    if chunk.delta:
+                        mark("first_content")
+                        mark("last_content",replace=True)
                     size+=len(chunk.delta)
                     if size>MAX_REPLY:oversized=True
                     if not oversized:
                         chunks.append(chunk.delta)
-                        if live_callback is not None:await live_callback(chunk.delta)
+                        if live_callback is not None:await live_callback(chunk.delta,replacement=replacement)
                 if chunk.finish_reason:
                     if chunk.finish_reason!="stop":raise RuntimeError("Unexpected terminal reason")
                     terminal=True
@@ -885,7 +892,7 @@ class APIServer:
         if body.get("stream",False):
             await self._check_circuit_or_recover()
             if trace is not None:headers["X-Request-ID"]=trace["id"]
-            response=web.StreamResponse(headers={**headers,"Cache-Control":"no-cache","X-Accel-Buffering":"no"})
+            response=web.StreamResponse(headers={**headers,"Cache-Control":"no-cache, no-transform","X-Accel-Buffering":"no"})
             response.content_type="text/event-stream"
             await response.prepare(request)
             if trace is not None:trace["bridge_stream_http_status"]=response.status
@@ -916,18 +923,30 @@ class APIServer:
                     recorded.extend(wire)
                 else:
                     response["bridge_live_log_truncated"]=True
-        async def live_content(delta):
-            content = projector.feed(delta)
+        async def live_content(delta, *, replacement=False):
+            if replacement:
+                content = projector.rebase(delta)
+                audit_event("delta_guard_revision",raw_chars=len(delta),emitted_chars=len(projector.emitted),
+                            new_chars=len(content),revision=projector.revisions,
+                            projection_frozen=projector.disabled,reason=projector.fallback_reason)
+            else:
+                content = projector.feed(delta)
             if not content:
                 return
             if projector.frames == 0:
                 await write_live_frame(chunk({"role":"assistant","content":""}))
+            frame_started=time.time_ns()
             await write_live_frame(chunk({"content":content}))
+            frame_written=time.time_ns()
             projector.emitted += content
             projector.frames += 1
+            if os.getenv("KESTREL_CLIENT_TRACE","1")=="1":
+                audit_event("client_trace_frame",frame=projector.frames,chars=len(content),
+                            write_started_ns=frame_started,write_completed_ns=frame_written,
+                            write_ms=round((frame_written-frame_started)/1e6,3))
             if projector.frames == 1:
                 mark("client_first_content")
-                audit_event("live_content_first",chars=len(content))
+                audit_event("live_content_first",chars=len(content),wrapper=projector.wrapper)
             trace = active_trace.get()
             if trace is not None:
                 trace["bridge_live_content_chars"] = len(projector.emitted)
@@ -1008,10 +1027,19 @@ class APIServer:
                             audit_event("private_capture", outcome="unavailable")
                     raise
                 if trace is not None:trace["bridge_repair_succeeded"]=True
-            remaining_content = projector.remaining(message["content"]) if projector is not None else message["content"]
+            try:
+                remaining_content = projector.remaining(message["content"]) if projector is not None else message["content"]
+            except BridgeError:
+                if trace is not None:trace["bridge_failure_reason"]="live_content_changed"
+                audit_event("delta_guard_rejected",reason="live_content_changed",chars=len(projector.emitted),
+                            revisions=projector.revisions)
+                raise
             if projector is not None:
                 audit_event("live_content_complete",frames=projector.frames,chars=len(projector.emitted),
-                            buffered_chars=len(remaining_content or ""))
+                            buffered_chars=len(remaining_content or ""),wrapper=projector.wrapper,
+                            raw_revisions=projector.revisions,fallback_reason=projector.fallback_reason or
+                                ("no_content_prefix" if not projector.started else None) or
+                                ("no_early_content" if not projector.frames else None))
             trace=active_trace.get()
             if trace is not None:
                 trace.update(bridge_finish_reason=finish,bridge_tool_call_count=len(message.get("tool_calls",[])),

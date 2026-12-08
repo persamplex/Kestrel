@@ -65,6 +65,7 @@ class BridgeError(RuntimeError):
             "Undeclared or disallowed function":"unknown_function",
             "Function arguments must be a JSON object":"function_arguments",
             "Missing assistant content":"missing_content",
+            "Live content differs from verified final reply":"live_content_changed",
             "Expected JSON object content":"response_format",
             "Invalid structured content JSON":"response_format",
             "Invalid function arguments JSON":"function_arguments",
@@ -400,8 +401,16 @@ def parse_error_diagnostics(error):
                  ("Unterminated string","unterminated_string"),
                  ("Extra data","extra_data"))
         kind = next((name for prefix,name in kinds if cause.msg.startswith(prefix)), "other")
-        return {"json_error_offset": cause.pos, "json_error_line": cause.lineno,
-                "json_error_column": cause.colno, "json_error_kind":kind}
+        details={"json_error_offset": cause.pos, "json_error_line": cause.lineno,
+                 "json_error_column": cause.colno, "json_error_kind":kind}
+        if kind=="extra_data":
+            suffix=cause.doc[cause.pos:]
+            # Bounded counts and a fixed class, never log the raw suffix.
+            stripped=suffix.strip(" \t\r\n")
+            details["json_extra_chars"]=len(suffix)
+            details["json_extra_kind"]=("closing_delimiters" if stripped and
+                all(c in "]} \t\r\n" for c in stripped) else "other")
+        return details
     return {}
 
 

@@ -41,6 +41,7 @@ class StreamChunk:
     delta: str
     finish_reason: str | None = None
     final_text: str | None = None
+    replace_snapshot: bool = False
 
 
 # Conservative fallback wait (seconds) when ChatGPT's pop-up gives no exact
@@ -1802,8 +1803,41 @@ class CDPDriver:
             effective_timeout=timeout if timeout is not None else (budgets.hard_timeout_seconds if budgets else 120)
             helper_timeout_ms=min(helper_timeout_ms,max(1000,int(effective_timeout*1000)))
             # V8 uses timeout (not timeoutMs). Keep its draft protection and
-            # internal insertion fallback; never call the helper a second time.
+            # internal insertion fallback; never issue a second send.
             expression="""(async()=>{if(location.origin!=='https://chatgpt.com'||!(%s))return {status:'helper_not_ready',success:false,code:'HELPER_NOT_READY',sent:false};const r=await window.sendMessage(%s,{timeout:%d,replaceDraft:false,send:true});return {status:r?.status,code:r?.code,stage:r?.stage,success:r?.success,sent:r?.sent,verified:r?.verified,method:r?.method,version:r?.version,mutationMs:r?.mutationMs,insertMs:r?.insertMs,clickMs:r?.clickMs,elapsedMs:r?.elapsedMs,characters:r?.characters};})()"""%(helper_ready,("traceExpected" if capture_scope.send_trace.enabled else json.dumps(text,ensure_ascii=True)),helper_timeout_ms)
+            # Optional strict preflight. The installed helper supports an
+            # insertion-only transaction (send:false). It must explicitly
+            # verify the draft and report sent:false before the sole send.
+            # Audit mode intentionally keeps the existing one-call path.
+            from .input_guard import mode as input_guard_mode
+            strict_input = input_guard_mode()=="strict"
+            if strict_input:
+                guard_expression = """(async(expected)=>{
+const origin=performance.timeOrigin,path=location.pathname;
+const start=performance.now();
+const limit=%d;
+const opts={timeout:limit,replaceDraft:false,send:false};
+if(location.origin!=='https://chatgpt.com'||typeof window.sendMessage!=='function')return {status:'failed',success:false,sent:false,code:'INPUT_GUARD_DRAFT_UNVERIFIED',inputGuardMatched:false};
+const r=await window.sendMessage(expected,opts);
+const elapsed=performance.now()-start;
+const reject=()=>({status:'failed',success:false,sent:false,code:'INPUT_GUARD_DRAFT_MISMATCH',inputGuardDraftMs:elapsed,inputGuardMatched:false});
+if(r?.success!==true||r?.status!=='draft_ready'||r?.verified!==true||r?.sent!==false)return {status:'failed',success:false,sent:r?.sent===false?false:null,code:'INPUT_GUARD_DRAFT_UNVERIFIED',inputGuardDraftMs:elapsed,inputGuardMatched:false};
+if(location.origin!=='https://chatgpt.com'||location.pathname!==path||performance.timeOrigin!==origin)return reject();
+const editors=[...document.querySelectorAll('[contenteditable=true][role=textbox],textarea#prompt-textarea,#prompt-textarea')].filter(e=>e.getClientRects().length);
+if(editors.length!==1)return reject();
+const e=editors[0];
+const candidates=[e.innerText,e.textContent,e.value].filter(v=>typeof v==='string');
+// Exact characters (outer formatting whitespace only); never guess or
+// coerce JSON values. The actual POST is checked independently in Python.
+if(!candidates.some(v=>v.trim()===expected.trim()))return reject();
+const guardRemaining=Math.floor(limit-(performance.now()-start));
+if(guardRemaining<1000)return reject();
+const sent=await (%s);
+return {...sent,inputGuardDraftMs:elapsed,inputGuardMatched:true};
+})(%s)"""
+                expected_arg="traceExpected" if capture_scope.send_trace.enabled else json.dumps(text,ensure_ascii=True)
+                guarded_send=expression.replace("timeout:"+str(helper_timeout_ms)+",replaceDraft", "timeout:guardRemaining,replaceDraft",1)
+                expression=guard_expression % (helper_timeout_ms,guarded_send,expected_arg)
             # Passive, bounded browser diagnostics. No fetch override or
             # synthetic clicks. Keep all timestamps in the browser clock.
             if capture_scope.send_trace.enabled:
@@ -1868,6 +1902,12 @@ finally{clearInterval(poll);t.max_timer_lag_ms=Math.max(0,lag);mo.disconnect();w
                         capture_scope.send_trace.helper(value)
                         helper_report=send_report(value)
                         status=helper_report["status"]
+                        if strict_input and isinstance(value,dict):
+                            from .identity_listener import CaptureResult
+                            if (value.get("code") in ("INPUT_GUARD_DRAFT_MISMATCH","INPUT_GUARD_DRAFT_UNVERIFIED")
+                                    and value.get("sent") is False and capture_scope.send_posts==0):
+                                capture_scope.capture_reason="input_guard_draft_unverified"
+                                capture_scope._resolve(CaptureResult(reason=capture_scope.capture_reason))
                 except asyncio.CancelledError:
                     logger.warning("SEND_HELPER request_id=%s target=%s status=cancelled",request_id,capture_scope.target_id)
                     raise
@@ -1941,12 +1981,12 @@ finally{clearInterval(poll);t.max_timer_lag_ms=Math.max(0,lag);mo.disconnect();w
                         or not capture_scope.observed_request_id or capture_scope.observed_status!=200):
                     raise NetworkReplyError("network_identity_unverified",capture_scope.observed_request_id,n.conversation_id)
             if live and buffered:
-                async for delta in n.updates(captured_uuid,timeout=max(0,deadline-time.monotonic()),
-                                             idle=60 if model and "thinking" in model else 30,live=True):
+                async for update in n.updates(captured_uuid,timeout=max(0,deadline-time.monotonic()),
+                                             idle=60 if model and "thinking" in model else 30,live=True,revisions=True):
                     check_live_identity()
                     mark("first_content")
                     mark("last_content",replace=True)
-                    yield StreamChunk(delta=delta)
+                    yield StreamChunk(delta=update.text,replace_snapshot=update.replace)
                 result=n.result(captured_uuid)
             else:
                 result=await n.wait(captured_uuid,timeout=max(0,deadline-time.monotonic()),

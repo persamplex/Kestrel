@@ -7,6 +7,7 @@ import codecs
 import json
 import re
 import time
+from dataclasses import dataclass
 
 ID = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.I)
 MAX_BYTES = 16 * 1024 * 1024
@@ -18,6 +19,13 @@ class NetworkReplyError(Exception):
         self.network_request_id=network_request_id
         self.conversation_id=conversation_id
         super().__init__("Network response failed: "+reason)
+
+
+@dataclass(frozen=True)
+class RawUpdate:
+    """A provisional public snapshot change, not a client-facing delta."""
+    text: str
+    replace: bool = False
 
 
 class NetworkReply:
@@ -221,26 +229,42 @@ class NetworkReply:
                 candidates.append((m["id"], "\n".join(parts)))
         return candidates[0] if len(candidates) == 1 else None
 
-    async def updates(self, captured_id, timeout, idle=30, *, live=False):
-        """Yield append-only public text before DONE; verify terminal result separately."""
+    async def updates(self, captured_id, timeout, idle=30, *, live=False, revisions=False):
+        """Yield provisional public text; revision-aware callers reconcile content.
+
+        A raw JSON rewrite is not a change to delivered content. Keep receiving
+        the original SSE in revisions mode; the caller checks the decoded
+        content against its actual client-visible prefix, including at DONE.
+        Legacy raw-delta callers retain append-only semantics.
+        """
         deadline = time.monotonic()+timeout
         start = time.monotonic()
         first_stream_deadline=start+idle
         emitted = ""
         message_id = None
+        rebase_pending = False
         while not self.failed:
             if self.done:
                 break
             if live:
                 candidate = self._live_candidate(captured_id)
-                if message_id is not None and (not candidate or candidate[0] != message_id or not candidate[1].startswith(emitted)):
-                    self.failed = "live_answer_changed"
-                    break
-                if candidate and len(candidate[1]) > len(emitted):
+                changed = message_id is not None and (
+                    not candidate or candidate[0] != message_id or not candidate[1].startswith(emitted))
+                if changed:
+                    if not revisions:
+                        self.failed = "live_answer_changed"
+                        break
+                    rebase_pending = True
+                # A missing/ambiguous public candidate is not a terminal
+                # error. Suppress provisional output until a unique candidate
+                # returns. The verified terminal result is still mandatory.
+                if candidate and (rebase_pending or len(candidate[1]) > len(emitted)):
                     message_id = candidate[0]
-                    delta = candidate[1][len(emitted):]
+                    delta = candidate[1] if rebase_pending else candidate[1][len(emitted):]
                     emitted = candidate[1]
-                    yield delta
+                    replacement = rebase_pending
+                    rebase_pending = False
+                    yield RawUpdate(delta, replacement) if revisions else delta
                     # Re-evaluate on resumption: producer may have received
                     # more SSE events while the client was applying backpressure.
                     continue
@@ -260,7 +284,7 @@ class NetworkReply:
             self.failed=("missing_conversation_id" if not self.conversation_id else
                          "input_identity_mismatch" if self.input_id and self.input_id!=captured_id else
                          "terminal_assistant_unverified")
-        if emitted and result:
+        if emitted and result and not revisions:
             candidate = self._live_candidate(captured_id)
             if not candidate or candidate[0] != message_id or not result[1].startswith(emitted):
                 self.failed = "live_answer_changed"

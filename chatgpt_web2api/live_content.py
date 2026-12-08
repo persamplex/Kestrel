@@ -7,11 +7,45 @@ import json
 import os
 import re
 
-from .json_bridge import MAX_REPLY, BridgeError
+from .json_bridge import MAX_REPLY, BridgeError, EXTERIOR, LABEL
 
 _PREFIX = re.compile(r'\A[ \t\r\n]*\{[ \t\r\n]*"content"[ \t\r\n]*:[ \t\r\n]*"')
 _HEX = frozenset("0123456789abcdefABCDEF")
 _SIMPLE = frozenset('"\\/bfnrt')
+
+
+# Same allowlisted opening forms as json_bridge.reply_object. A partial
+# prefix is provisional: the complete closing wrapper and strict envelope
+# are still checked before any tool calls or successful terminal frame.
+_TAG_OPEN = re.compile(r"\A<(?:answer|output|result|response|json|escape)>", re.IGNORECASE)
+_FENCE_OPEN = re.compile(r"\A[ \t]*```(?:json)?[ \t]*\r?\n", re.IGNORECASE)
+_PREFIX_LIMIT = 1024
+
+
+def content_start(probe):
+    """Recognize only a content-first object at an allowed envelope boundary."""
+    text = probe.lstrip(EXTERIOR)
+    labelled = False
+    for _ in range(2):
+        m = LABEL.match(text)
+        if not m:
+            break
+        labelled = True
+        text = text[m.end():].lstrip(EXTERIOR)
+    shape = "json_label" if labelled else "object"
+    wrapper = _TAG_OPEN.match(text)
+    if wrapper:
+        shape = "tagged_json"
+        text = text[wrapper.end():].lstrip(EXTERIOR)
+    else:
+        wrapper = _FENCE_OPEN.match(text)
+        if wrapper:
+            shape = "json_fence"
+            text = text[wrapper.end():].lstrip(EXTERIOR)
+    m = _PREFIX.match(text)
+    if m is None:
+        return None
+    return len(probe)-len(text)+m.end(), shape
 
 
 class ContentStream:
@@ -24,6 +58,28 @@ class ContentStream:
         self.disabled = False
         self.emitted = ""
         self.frames = 0
+        self.wrapper = "plain" if plain else None
+        self.fallback_reason = None
+        self._replay_prefix = ""
+        self.revisions = 0
+
+    def rebase(self, snapshot):
+        """Reproject a revised raw snapshot without replaying visible content.
+
+        A partial replacement may be shorter than the delivered prefix. Hold
+        output until its decoded text catches up; on conflict freeze only
+        live projection. The final validated reply decides success or error.
+        """
+        self.revisions += 1
+        self.raw_count = 0
+        self.pending = ""
+        self.started = self.plain
+        self.closed = False
+        self.disabled = False
+        self.wrapper = "plain" if self.plain else None
+        self.fallback_reason = None
+        self._replay_prefix = self.emitted
+        return self.feed(snapshot)
 
     def _invalid(self):
         if self.emitted and (self.plain or os.getenv("KESTREL_STREAM_GUARD","1") != "1"):
@@ -32,10 +88,27 @@ class ContentStream:
         # validate the completed envelope; remaining() still checks the exact
         # emitted prefix before any additional content or tool calls.
         self.disabled = True
+        self.fallback_reason = "invalid_content"
         self.pending = ""
         return ""
 
     def feed(self, delta):
+        content = self._decode(delta)
+        if not self._replay_prefix or not content:
+            return content
+        prefix = self._replay_prefix
+        if prefix.startswith(content):
+            self._replay_prefix = prefix[len(content):]
+            return ""
+        if content.startswith(prefix):
+            self._replay_prefix = ""
+            return content[len(prefix):]
+        self.disabled = True
+        self.pending = ""
+        self.fallback_reason = "revision_content_conflict"
+        return ""
+
+    def _decode(self, delta):
         if not isinstance(delta, str):
             return self._invalid()
         self.raw_count += len(delta)
@@ -49,15 +122,17 @@ class ContentStream:
             return delta
         self.pending += delta
         if not self.started:
-            match = _PREFIX.match(self.pending)
+            match = content_start(self.pending[:_PREFIX_LIMIT])
             if not match:
-                # Small bounded probe: unsupported field order, wrappers,
-                # null content etc. fall back to the verified final reply.
-                if len(self.pending) > 1024:
+                # Never search arbitrary prose, nested wrappers or tool
+                # arguments for a content key. Keep the final-only path.
+                if len(self.pending) >= _PREFIX_LIMIT:
                     self.disabled = True
+                    self.fallback_reason = "prefix_not_recognized"
                     self.pending = ""
                 return ""
-            self.pending = self.pending[match.end():]
+            offset, self.wrapper = match
+            self.pending = self.pending[offset:]
             self.started = True
         data = self.pending
         i = 0

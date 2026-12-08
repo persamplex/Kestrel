@@ -1,0 +1,20 @@
+[Unit]
+Description=Kestrel passive SSE arrival trace for OpenCode
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/default/kestrel-client-trace
+ExecStart=/usr/bin/python3 /opt/kestrel-client-trace/client_trace.py --container opencode --server ${KESTREL_TRACE_SERVER} --port ${KESTREL_TRACE_PORT}
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+PrivateTmp=true
+UMask=0077
+MemoryMax=192M
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=10000
+
+[Install]
+WantedBy=multi-user.target

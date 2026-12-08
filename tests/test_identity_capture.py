@@ -59,3 +59,27 @@ class IdentityCapture(unittest.IsolatedAsyncioTestCase):
             result = await listener.wait_for_captured_uuid(timeout=0)
             self.assertEqual(result, uuid if matches else None)
             scope.close()
+
+    async def test_input_guard_strict_does_not_accept_changed_protocol(self):
+        from unittest.mock import patch
+        expected='{"protocol":"kestrel-json-v1","request":{"messages":[{"content":"original"}]}}'
+        for mode,actual,should_accept in (
+            ("audit",expected.replace("original","changed"),True),
+            ("strict",expected.replace("original","changed"),False),
+            ("strict",expected.replace("original","bad"+chr(92)+"_escape"),False),
+            ("strict",json.dumps(json.loads(expected),indent=2),True),
+        ):
+            with self.subTest(mode=mode,accept=should_accept),patch.dict("os.environ",{"KESTREL_INPUT_GUARD":mode}):
+                listener=IdentityListener(MagicMock())
+                scope=listener.arm_capture_scope(expected_text_hash=hash_sent_text(expected),
+                    expected_text=expected,conversation_id=None,target_id="tab")
+                uid="00000000-0000-0000-0000-000000000001"
+                payload={"action":"next","messages":[{"id":uid,"author":{"role":"user"},"content":{"parts":[actual]}}]}
+                listener._on_request_will_be_sent({"params":{"requestId":"fixture","request":{
+                    "url":"https://chatgpt.com/backend-api/f/conversation","method":"POST","postData":json.dumps(payload)}}})
+                listener._on_response_received({"params":{"requestId":"fixture","response":{"status":200}}})
+                await asyncio.sleep(0)
+                result=await listener.wait_for_captured_uuid(timeout=.1)
+                self.assertEqual(result,uid if should_accept else None)
+                if not should_accept:self.assertTrue(scope.capture_reason.startswith("input_guard_"))
+                scope.close()
