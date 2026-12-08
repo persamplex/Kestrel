@@ -22,6 +22,18 @@ from .selectors import selectors, visible_editor
 LOGIN_TIMEOUT = 900
 VNC_PORT = 5908
 WEB_PORT = 6080
+def live_renderer_flags(config, *, keep_browser):
+    """Prioritize rendering in the dedicated persistent API browser only."""
+    if not keep_browser or os.getenv("KESTREL_LIVE_RENDERER_PRIORITY","1")!="1":
+        return []
+    flags=("--disable-background-timer-throttling",
+           "--disable-renderer-backgrounding",
+           "--disable-backgrounding-occluded-windows")
+    # Keep explicit operator options authoritative.
+    existing={a.split("=",1)[0] for a in config.chrome.extra_args}
+    return [flag for flag in flags if flag not in existing]
+
+
 SESSION_CHECK = """(async () => {
     if (location.origin !== "https://chatgpt.com") return false;
     const response = await fetch("/api/auth/session", {cache: "no-store"});
@@ -207,7 +219,8 @@ async def run_login(*, keep_browser=False, persistent_password=False):
         chrome = await asyncio.create_subprocess_exec(
             config.chrome.chrome_path, f"--remote-debugging-port={port}",
             f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
-            "--start-maximized", "--disable-3d-apis", "--disable-webgl", "--disable-webgl2", *config.chrome.extra_args, home,
+            "--start-maximized", "--disable-3d-apis", "--disable-webgl", "--disable-webgl2",
+            *live_renderer_flags(config,keep_browser=keep_browser), *config.chrome.extra_args, home,
             stderr=asyncio.subprocess.PIPE,
         )
         processes.append(chrome)

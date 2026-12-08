@@ -328,6 +328,8 @@ class OwnedPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls[0][0],self.calls[1][0])
 
     async def test_rate_limit_blocks_account_and_never_replays(self):
+        pool=self.api._async_queue
+        self.assertEqual(pool.pool_acquire_seconds,min(30,pool.runtime.queue_seconds))
         r = await self.post("limit")
         self.assertEqual(r.status,429)
         self.assertGreaterEqual(int(r.headers["Retry-After"]),1)

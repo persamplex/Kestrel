@@ -99,12 +99,35 @@ def _unwrap(raw):
 _MAX_EXTRA_CLOSERS = 4
 
 
+def repair_redundant_json_quote_brace_suffix(text, error):
+    """Remove only the observed dangling quote+brace after a strict envelope.
+
+    The prefix must already be a complete bridge object, not a string or
+    arbitrary JSON value. Never search for an object inside prose, repair
+    string-encoded arguments, or discard another complete JSON value.
+    The caller still performs all semantic and emitted-prefix checks.
+    """
+    if (not isinstance(text,str) or len(text)>bridge.MAX_REPLY
+            or not isinstance(error,json.JSONDecodeError)
+            or error.doc!=text or error.msg!="Extra data"
+            or text[error.pos:]!='"}'):
+        raise error
+    candidate=bridge.strict_loads(text[:error.pos])
+    if (not isinstance(candidate,dict) or not {"content","tool_calls"}<=candidate.keys()
+            or set(candidate)-{"content","tool_calls","refusal"}):
+        raise error
+    return candidate,Counter({"redundant_quote_brace_suffix":2})
+
+
 def _load_object_with_suffix(text, *, allow_suffix=False):
     try:
         return bridge.strict_loads(text), Counter()
     except json.JSONDecodeError as exc:
         if not allow_suffix or exc.msg != "Extra data":
             raise
+        if (os.getenv("KESTREL_DETERMINISTIC_JSON_BOUNDARY_REPAIR","1")=="1"
+                and text[exc.pos:]=='"}'):
+            return repair_redundant_json_quote_brace_suffix(text,exc)
         prefix = text[:exc.pos].rstrip(_WHITESPACE)
         suffix = text[len(prefix):]
         closers = suffix.translate(str.maketrans("", "", _WHITESPACE))
@@ -117,14 +140,76 @@ def _load_object_with_suffix(text, *, allow_suffix=False):
         return candidate, Counter({"extra_closing_delimiter": len(closers)})
 
 
+# Only substitute existing, mismatched closing tokens in a complete
+# outer-envelope suffix. Never supply missing tokens at EOF, alter quoted
+# content, or choose among multiple plausible value repairs.
+_MAX_BOUNDARY_SUFFIX = 32
+_MAX_BOUNDARY_SUBSTITUTIONS = 2
+
+
+def repair_mismatched_json_closing_boundary(text, error):
+    """Repair a uniquely determined closing-token suffix, or fail closed."""
+    if (not isinstance(text,str) or len(text)>bridge.MAX_REPLY
+            or not isinstance(error,json.JSONDecodeError)
+            or error.doc!=text or error.msg!="Expecting ',' delimiter"
+            or not 0<=error.pos<len(text) or text[error.pos] not in "]}"):
+        raise error
+    suffix=text[error.pos:]
+    if len(suffix)>_MAX_BOUNDARY_SUFFIX or any(c not in "]}"+_WHITESPACE for c in suffix):
+        raise error
+    # Compute the required closers from already present opening tokens.
+    # Ignore all characters inside JSON strings, including escaped quotes.
+    stack=[]
+    quoted=escaped=False
+    if not text.lstrip(_WHITESPACE).startswith("{"):
+        raise error
+    for i in range(error.pos):
+        c=text[i]
+        if quoted:
+            if escaped:escaped=False
+            elif c=="\\":escaped=True
+            elif c=='"':quoted=False
+        elif c=='"':quoted=True
+        elif c in "{[":
+            stack.append("}" if c=="{" else "]")
+            if len(stack)>_MAX_BOUNDARY_SUFFIX:
+                raise error
+        elif c in "]}":
+            if not stack or stack.pop()!=c:raise error
+            if not stack:raise error
+    if quoted or escaped or not stack:raise error
+    expected=list(reversed(stack))
+    actual=[c for c in suffix if c not in _WHITESPACE]
+    # The number of structural tokens must already be exact. In particular,
+    # do not repair a genuinely truncated reply by inventing closers.
+    if len(actual)!=len(expected):raise error
+    count=sum(a!=b for a,b in zip(actual,expected))
+    if not 1<=count<=_MAX_BOUNDARY_SUBSTITUTIONS:raise error
+    required=iter(expected)
+    fixed=text[:error.pos]+"".join(c if c in _WHITESPACE else next(required) for c in suffix)
+    obj=bridge.strict_loads(fixed)
+    if not isinstance(obj,dict):raise error
+    return obj,Counter({"mismatched_closing_delimiter":count})
+
+
+def _load_with_boundary_repair(text, *, allow_suffix=False):
+    try:
+        return _load_object_with_suffix(text,allow_suffix=allow_suffix)
+    except json.JSONDecodeError as exc:
+        # Only the outer reply envelope, not a string-encoded tool argument.
+        if not allow_suffix or os.getenv("KESTREL_DETERMINISTIC_JSON_BOUNDARY_REPAIR","1")!="1":
+            raise
+        return repair_mismatched_json_closing_boundary(text,exc)
+
+
 def _strict_or_normalized(text, *, allow_suffix=False):
     try:
-        return _load_object_with_suffix(text, allow_suffix=allow_suffix)
+        return _load_with_boundary_repair(text, allow_suffix=allow_suffix)
     except json.JSONDecodeError:
         fixed, edits = normalize_syntax(text)
         if not edits:
             raise
-        obj, suffix_edits = _load_object_with_suffix(fixed, allow_suffix=allow_suffix)
+        obj, suffix_edits = _load_with_boundary_repair(fixed, allow_suffix=allow_suffix)
         edits.update(suffix_edits)
         if sum(edits.values()) > MAX_EDITS:
             raise ValueError("repair budget exceeded")

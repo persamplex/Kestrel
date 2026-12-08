@@ -79,6 +79,37 @@ class Update12Tests(unittest.IsolatedAsyncioTestCase):
                           warm_draft_recoveries=0,warm_blank_verified=0)
         return b,d,lease
 
+    async def test_default_pool_prepare_never_sends_prompt_or_selects_model(self):
+        b,d,lease=self.warm_fixture()
+        worker=SimpleNamespace(_bridge_collect=AsyncMock(),_init_warm_conv="old")
+        b.tabs[0]=(d,worker)
+        b._warm_blank=AsyncMock()
+        b.warm_helpers_expression=OwnedDriverBrowser.warm_helpers_expression
+        b.owns_worker_target=MagicMock(return_value=True)
+        d._js_strict=AsyncMock(return_value=True)
+        with patch.dict("os.environ",{"KESTREL_WARMUP_SEND_PROMPT":"0","KESTREL_WARMUP_PROMPT_FILE":"/nonexistent/fixture"}),patch("chatgpt_web2api.lock_resolver.resolve_mutation_lock",return_value=(9222,"fixture")),patch("chatgpt_web2api.lock_resolver.MutationLock",return_value=MagicMock()),patch("chatgpt_web2api.model_modes.UI") as ui:
+            await OwnedDriverBrowser.prepare(b,0)
+        worker._bridge_collect.assert_not_awaited()
+        ui.assert_not_called()
+        b._warm_blank.assert_awaited_once_with(d,lease,allow_navigation=False,wait_seconds=15)
+        b.foreground.scope.assert_called_once_with(d,preparation=True)
+        self.assertIsNone(worker._init_warm_conv)
+        with patch("chatgpt_web2api.draft_recovery.inspect_fresh_or_draft",AsyncMock(return_value={"blank":True,"draft":None})):
+            await OwnedDriverBrowser.check_spare(b,0)
+        with patch("chatgpt_web2api.draft_recovery.inspect_fresh_or_draft",AsyncMock(return_value={"blank":False,"draft":{"text":"fixture"}})):
+            with self.assertRaises(RuntimeError):
+                await OwnedDriverBrowser.check_spare(b,0)
+        worker._bridge_collect.assert_not_awaited()
+
+    async def test_cold_blank_waits_for_full_form_hydration(self):
+        b,d,lease=self.warm_fixture()
+        blank={"blank":True,"draft":None}
+        with patch("chatgpt_web2api.draft_recovery.inspect_fresh_or_draft",AsyncMock(side_effect=[{"blank":False,"draft":None},blank,blank])),patch("chatgpt_web2api.draft_recovery.recover_plain_draft",AsyncMock()) as recover:
+            await OwnedDriverBrowser._warm_blank(b,d,lease,allow_navigation=False,wait_seconds=2)
+        b.guard.check.assert_called()
+        recover.assert_not_awaited()
+        self.assertEqual(b.warm_blank_verified,1)
+
     async def test_warm_blank_requires_verified_state(self):
         b,d,lease=self.warm_fixture()
         b.guard.prepare_browser=AsyncMock()

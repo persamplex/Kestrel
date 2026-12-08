@@ -504,6 +504,8 @@ class APIServer:
             prefix = "[System Instructions]\n" + "\n".join(system_parts) + "\n\n"
         full_text = prefix + "\n".join(conversation_lines)
         if bridge:
+            from .literal_composer import enabled as literal_enabled
+            literal=literal_enabled()
             try:
                 prompt_body = body
                 previous_tool_calls = None
@@ -513,11 +515,18 @@ class APIServer:
                     if any(m["role"] == "tool" for m in messages[start:]):
                         normalized, _ = json_bridge.normalize_messages(messages[start - 1:start])
                         previous_tool_calls = normalized[0].get("tool_calls")
-                full_text = json_bridge.prompt(prompt_body, model, continuation=bool(history_match),
-                                               previous_tool_calls=previous_tool_calls,
-                                               tool_catalog_reference=request.get("kestrel_tool_catalog_reference"))
-                if len(full_text.encode("utf-8"))>json_bridge.MAX_JSON:
-                    raise ValueError("JSON request too large")
+                if request.get("kestrel_completed_turn_recovery"):
+                    if not history_match or history_match[1]!=len(messages) or json_bridge.uses_plain_text(body):
+                        return json_bridge.invalid("Completed-turn recovery requires an exact JSON bridge history","messages")
+                    full_text=json_bridge.encode_prompt(json_bridge.completed_turn_recovery_prompt(body),literal=literal)
+                else:
+                    full_text = json_bridge.prompt(prompt_body, model, continuation=bool(history_match),
+                                                   previous_tool_calls=previous_tool_calls,
+                                                   tool_catalog_reference=request.get("kestrel_tool_catalog_reference"),
+                                                   literal=literal)
+                json_bridge.check_prompt_budget(full_text,literal=literal)
+            except json_bridge.PromptTooLarge as exc:
+                return self._error_response(exc)
             except (ValueError,TypeError,UnicodeError,RecursionError):
                 return json_bridge.invalid("Request cannot be encoded as bounded JSON","messages")
 
@@ -615,16 +624,18 @@ class APIServer:
                     submission_started=False
                     try:
                         async with AsyncExitStack() as ui_stack:
-                            if self._foreground_gate and not conversation_id:
-                                await ui_stack.enter_async_context(self._foreground_gate.scope(self._driver))
                             # No implicit conversation sharing between API requests.
                             mark("recovery_start")
                             async with stage_deadline("recovery",15):
                                 await self._recovery.prepare()
                             mark("recovery_end")
+                            # Acquire the verified UI lease before navigation, after
+                            # transport recovery (which may replace the CDP socket).
+                            if self._foreground_gate:
+                                await ui_stack.enter_async_context(self._foreground_gate.scope(self._driver))
                             mark("navigation_start")
                             nav_started = time.monotonic()
-                            async with stage_deadline("navigation",35):
+                            async with stage_deadline("navigation",55 if conversation_id else 35):
                                 init_cid = getattr(self, "_init_warm_conv", None)
                                 self._init_warm_conv = None
                                 if init_cid and not temporary and not conversation_id and not project_id:
@@ -639,7 +650,11 @@ class APIServer:
                                         logger.info("Smart warm view validated; navigation reused")
                                 elif conversation_id:
                                     self._warm_state.invalidate()
-                                    await self._driver.navigate_conversation(conversation_id)
+                                    if self._foreground_gate:
+                                        async with self._foreground_gate.navigation_scope(self._driver,conversation_id):
+                                            await self._driver.navigate_conversation(conversation_id)
+                                    else:
+                                        await self._driver.navigate_conversation(conversation_id)
                                 else:
                                     self._warm_state.invalidate()
                                     await self._driver.navigate_new_chat(gizmo_id=project_id)
@@ -650,8 +665,6 @@ class APIServer:
                                         mode="temporary" if temporary else
                                         "continuation" if conversation_id else "new")
                             logger.info("Pre-send navigation %.3fs",time.monotonic()-nav_started)
-                            if self._foreground_gate and conversation_id:
-                                await ui_stack.enter_async_context(self._foreground_gate.scope(self._driver))
                             self._using_temporary = temporary
                             controls = UI(self._driver)
                             mark("validation_start")
@@ -730,13 +743,16 @@ class APIServer:
         from .json_bridge import BridgeError
         from .cdp_driver import SendReadinessError
         trace=active_trace.get() or {}
-        if trace.get("bridge_sse_done_written"):
+        if trace.get("bridge_sse_done_written") or trace.get("ui_rate_limit_no_send"):
             return
         code=trace.get("bridge_stream_error",{}).get("error_code")
         if not code:
             from .api_errors import classify
             code="cancelled" if isinstance(exc,asyncio.CancelledError) else classify(exc)[1] if exc else "browser_error"
-        self._failed_requests[fingerprint]={"expires":time.monotonic()+300,"code":code,"request_id":trace.get("id")}
+        from .completed_turn_recovery import duplicate_cooldown
+        cooldown=duplicate_cooldown(code=code,submitted="submitted" in trace.get("marks",{}),
+            completed=bool(trace.get("bridge_completed_turn_recovery") and trace.get("bridge_failed_conversation_id")),cid=trace.get("bridge_failed_conversation_id"))
+        self._failed_requests[fingerprint]={"expires":time.monotonic()+cooldown,"code":code,"request_id":trace.get("id")}
 
     async def _check_circuit_or_recover(self) -> None:
         """Fail-fast if a breaker is open, with one exception: if AUTH_EXPIRED
@@ -774,24 +790,37 @@ class APIServer:
 
     # ── Response formatters ───────────────────────────────────
 
-    async def _bridge_collect(self, text, model, timeout, response=None, *, repair=False, live_callback=None):
+    async def _bridge_collect(self, text, model, timeout, response=None, *, repair=False, live_callback=None, literal=False, kind=None, progress_callback=None):
         from .completion_detector import DetectorBudgets
         from .json_bridge import BridgeError,MAX_REPLY
         backend_model="gpt-6.2-thinking" if model.endswith(("-medium","-high")) else "gpt-6.2"
         budgets=DetectorBudgets.from_config(self._config.chatgpt,backend_model)
-        source=self._driver.send_and_stream(text,timeout=timeout,budgets=budgets,model=backend_model,buffered=True,live=live_callback is not None)
+        # Only the API protocol encoder opts in to literal transport.
+        # Warmup and other internal plain prompts retain the original sender.
+        source=self._driver.send_and_stream(text,timeout=timeout,budgets=budgets,model=backend_model,buffered=True,live=live_callback is not None,literal=literal)
         trace=active_trace.get()
-        attempt={"kind":"repair" if repair else "initial","outcome":"incomplete","submission_state":"not_submitted"}
+        attempt={"kind":kind or ("repair" if repair else "initial"),"outcome":"incomplete","submission_state":"not_submitted"}
         started=time.monotonic()
         if trace is not None:
             trace.setdefault("bridge_attempts",[]).append(attempt)
             trace["_bridge_active_attempt"]=attempt
         audit_event("model_attempt_started",kind=attempt["kind"],input_chars=len(text))
         chunks=[];size=0;terminal=False;oversized=False;completed=False;final_text=None
-        iterator=self._stream_keepalive(response,source) if response is not None else source
+        received_raw=False
+        async def progress_tick():
+            if progress_callback is None:return
+            phase=("receiving" if received_raw else "waiting"
+                   if attempt["submission_state"] in ("submitted","acknowledged") else "sending")
+            await progress_callback(phase,heartbeat=True)
+        iterator=(self._stream_keepalive(response,source,interval=3 if progress_callback else 15,
+                    on_tick=progress_tick if progress_callback else None) if response is not None else source)
         try:
+            if progress_callback is not None:await progress_callback("sending")
             async for chunk in iterator:
                 replacement = getattr(chunk,"replace_snapshot",False)
+                if (chunk.delta or replacement) and not received_raw:
+                    received_raw=True
+                    if progress_callback is not None:await progress_callback("receiving")
                 if replacement:
                     # Raw provisional history is superseded, not appended.
                     # Never treat this as a second upstream submission.
@@ -829,9 +858,9 @@ class APIServer:
         if not terminal:raise RuntimeError("Response ended without verified completion")
         return "" if oversized else "".join(chunks)
 
-    async def _bridge_repair(self,identity,model,timeout,response,*,live_callback=None):
+    async def _bridge_repair(self,identity,model,timeout,response,*,live_callback=None,body=None,payload=None,kind="repair",progress_callback=None):
         """One new format-only turn, only after verified completion and same owned chat."""
-        from .json_bridge import BridgeError,REPAIR,encode_prompt
+        from .json_bridge import BridgeError,REPAIR,encode_prompt,check_prompt_budget,repair_prompt
         from .model_modes import ID_RE
         from .rest_owned_pool import OwnedDriverBrowser
         from urllib.parse import urlparse,parse_qs
@@ -866,14 +895,24 @@ class APIServer:
                 raise BridgeError("Repair composer is not safely empty")
             await lease.verify()
             trace=active_trace.get()
-            if trace is not None:trace["bridge_repair_attempted"]=True
-            logger.info("JSON bridge format-only correction started")
-            return await self._bridge_collect(encode_prompt(REPAIR),model,timeout,response,repair=True,live_callback=live_callback)
+            if trace is not None:
+                if kind=="repair":trace["bridge_repair_attempted"]=True
+                else:trace["bridge_catalog_followup_attempted"]=True
+            audit_event("bridge_followup_started",kind=kind)
+            logger.info("JSON bridge internal follow-up started kind=%s",kind)
+            from .literal_composer import enabled as literal_enabled
+            literal=literal_enabled()
+            repair_text=encode_prompt(payload if payload is not None else repair_prompt(body) if body is not None else REPAIR,literal=literal)
+            check_prompt_budget(repair_text,literal=literal)
+            return await self._bridge_collect(repair_text,model,timeout,response,repair=kind=="repair",
+                                             kind=kind,live_callback=live_callback,literal=literal,
+                                             progress_callback=progress_callback)
 
     async def _bridge_response(self,request,model,text,timeout,body):
         from .json_bridge import (BridgeError, ignored, reply_shape, reply_diagnostics,
                                   uses_plain_text, parse_error_diagnostics, capture_once, CAPTURE, strict_loads, prompt_encoding,
-                                  post_tool_turn, post_tool_guard_enabled)
+                                  post_tool_turn, post_tool_guard_enabled, tool_action_enabled,batch_tool_calling_enabled,
+                                  mcp_codemode_discovery_enabled)
         from .model_modes import public_conversation_id
         from . import responses_adapter
         responses_api = responses_adapter.REQUEST_BODY in request
@@ -890,6 +929,17 @@ class APIServer:
         omitted=trace.get("bridge_ignored_message_fields",[]) if trace else []
         if omitted:headers["X-Kestrel-Ignored-Message-Fields"]=",".join(omitted)
         include_usage=(body.get("stream_options") or {}).get("include_usage") is True
+        progress_enabled=(body.get("stream",False) and not responses_api
+                          and os.getenv("KESTREL_STREAM_PROGRESS","1")=="1")
+        # Keep the optional metadata-only diagnostic mode, but restore
+        # visible server status for reasoning-compatible clients. This is
+        # synthetic progress, never model reasoning.
+        progress_mode=os.getenv("KESTREL_STREAM_PROGRESS_MODE","reasoning")
+        if progress_mode not in ("metadata","reasoning"):progress_mode="metadata"
+        if progress_enabled:
+            headers["X-Kestrel-Stream-Progress"]="1"
+            headers["X-Kestrel-Stream-Progress-Mode"]=progress_mode
+            audit_event("stream_progress_mode",mode=progress_mode)
         if body.get("stream",False):
             await self._check_circuit_or_recover()
             if trace is not None:headers["X-Request-ID"]=trace["id"]
@@ -925,6 +975,30 @@ class APIServer:
                     recorded.extend(wire)
                 else:
                     response["bridge_live_log_truncated"]=True
+        from .stream_progress import StreamProgress
+        progress=StreamProgress() if progress_enabled else None
+        role_sent=False
+        async def send_role():
+            nonlocal role_sent
+            if not role_sent:
+                await write_live_frame(chunk({"role":"assistant","content":""}))
+                role_sent=True
+        def progress_frame(phase,*,heartbeat=False):
+            if progress is None:return None
+            entry=progress.frame(phase,heartbeat=heartbeat)
+            if entry is None:return None
+            delta={"reasoning_content":entry["text"]} if progress_mode=="reasoning" else {}
+            return chunk(delta,kestrel_progress=entry["metadata"])
+        async def send_progress(phase,*,heartbeat=False):
+            # Do not keep inserting waiting notices after actual assistant
+            # text has started. A terminal error is buffered separately.
+            if projector is not None and projector.emitted:return
+            frame=progress_frame(phase,heartbeat=heartbeat)
+            if frame is None:return
+            await send_role()
+            await write_live_frame(frame)
+            audit_event("stream_progress",**frame["kestrel_progress"])
+        progress_callback=send_progress if progress_enabled else None
         async def live_content(delta, *, replacement=False):
             if replacement:
                 content = projector.rebase(delta)
@@ -936,7 +1010,7 @@ class APIServer:
             if not content:
                 return
             if projector.frames == 0:
-                await write_live_frame(chunk({"role":"assistant","content":""}))
+                await send_role()
             frame_started=time.time_ns()
             await write_live_frame(chunk({"content":content}))
             frame_written=time.time_ns()
@@ -957,6 +1031,14 @@ class APIServer:
         trace = active_trace.get()
         shape = (trace or {}).get("request_shape", {})
         catalog_reference = request.get("kestrel_tool_catalog_reference") or {}
+        from .bridge_middleware import BridgeTurnManager
+        middleware=BridgeTurnManager(body,catalog_reference)
+        if request.get("kestrel_completed_turn_recovery"):
+            # This incoming request is already the one correction attempt.
+            # Do not automatically send yet another correction/catalog turn.
+            middleware.claim("repair")
+            if trace is not None:trace["bridge_completed_turn_recovery"]=True
+            audit_event("completed_turn_recovery_started",mode="format_only")
         post_tool = post_tool_guard_enabled() and post_tool_turn(body["messages"]) and not plain_text
         audit_event("browser_input", model=model, stream=bool(response is not None),
                     message_count=shape.get("message_count"), role_counts=shape.get("role_counts"),
@@ -965,14 +1047,34 @@ class APIServer:
                     tool_catalog_reused=bool(catalog_reference),
                     tool_catalog_reuses=catalog_reference.get("reuse_count",0),
                     catalog_refresh_deferred=bool(catalog_reference.get("refresh_deferred_for_tool_result")),
-                    post_tool_guard=post_tool,live_content_enabled=live_enabled, prompt_encoding_policy=prompt_encoding())
+                    post_tool_guard=post_tool,tool_action_guard=tool_action_enabled(body),
+                    batch_tool_calling=batch_tool_calling_enabled(body),parallel_tool_calls=body.get("parallel_tool_calls",True),
+                    mcp_codemode_discovery=mcp_codemode_discovery_enabled(body),
+                    tool_choice_mode="named" if isinstance(choice,dict) else choice or ("auto" if body.get("tools") else "none"),
+                    live_content_enabled=live_enabled, prompt_encoding_policy=prompt_encoding())
         try:
-            raw=await self._bridge_collect(text,model,timeout,response,live_callback=live_content if live_enabled else None)
+            from .literal_composer import enabled as literal_enabled
+            raw=await self._bridge_collect(text,model,timeout,response,live_callback=live_content if live_enabled else None,
+                                           literal=literal_enabled(),progress_callback=progress_callback)
             initial_reply = raw
             trace=active_trace.get()
             shape=reply_shape(raw)
             if trace is not None:trace["bridge_initial_reply_shape"]=shape
             audit_event("reply_shape",attempt="initial",**reply_diagnostics(raw))
+            # Control replies are consumed locally, never exposed as client
+            # tool calls or content. The same verified-chat guard is reused.
+            if not plain_text and middleware.wants_catalog(raw) and not (projector and projector.emitted):
+                if projector is not None:
+                    projector=ContentStream(plain=False)
+                live_attempt="tool_catalog"
+                audit_event("bridge_catalog_requested",tool_count=len(body.get("tools") or []))
+                await send_progress("catalog")
+                raw=await self._bridge_repair(identity,model,timeout,response,
+                    payload=middleware.catalog(),kind="tool_catalog",
+                    live_callback=live_content if live_enabled else None,progress_callback=progress_callback)
+                if trace is not None:trace["bridge_catalog_supplied"]=True
+                audit_event("reply_shape",attempt="tool_catalog",**reply_diagnostics(raw))
+            await send_progress("validating")
             try:
                 if plain_text:
                     if not raw.strip():
@@ -987,9 +1089,14 @@ class APIServer:
                     trace["bridge_initial_failure_reason"]=exc.reason
                 audit_event("json_validation",attempt="initial",outcome="invalid",reason=exc.reason,
                             **parse_error_diagnostics(exc))
-                # Already delivered content cannot be retracted. Never send
-                # a repair answer on top of it or report a false success.
-                if projector is not None and projector.emitted:
+                # Only a structural decoding failure can receive a bounded
+                # prefix-preserving correction after public text was sent.
+                # The correction is fully buffered and its prefix checked
+                # before any new text or tool proposal is released.
+                emitted_prefix=projector.emitted if projector is not None else ""
+                prefix_repair=bool(emitted_prefix and
+                    middleware.can_repair_preserving_emitted_prefix(exc.reason,emitted_prefix))
+                if emitted_prefix and not prefix_repair:
                     if trace is not None:trace["bridge_failure_reason"]=exc.reason
                     audit_event("live_content_aborted",reason=exc.reason,chars=len(projector.emitted))
                     if trace is not None and (CAPTURE / "capture-next-failure").is_file():
@@ -1007,6 +1114,10 @@ class APIServer:
                         except (ValueError, TypeError, RecursionError, OSError):
                             audit_event("private_capture", outcome="unavailable")
                     raise
+                if middleware.followup_kind is not None:
+                    if trace is not None:trace["bridge_failure_reason"]=exc.reason
+                    audit_event("bridge_followup_exhausted",kind=middleware.followup_kind,reason=exc.reason)
+                    raise
                 try:
                     raw = None
                     live_repair = (projector is not None and not projector.emitted
@@ -1016,14 +1127,38 @@ class APIServer:
                         # provisional parser state, not the verified history.
                         projector = ContentStream(plain=False)
                         live_attempt = "repair"
-                    audit_event("live_repair_start",enabled=live_repair)
-                    raw=await self._bridge_repair(identity,model,timeout,response,
-                                                  live_callback=live_content if live_repair else None)
+                    audit_event("live_repair_start",enabled=live_repair,prefix_preserving=prefix_repair)
+                    if prefix_repair:
+                        live_attempt="prefix_preserving_repair"
+                        if trace is not None:trace["bridge_prefix_repair_attempted"]=True
+                        audit_event("prefix_preserving_repair_started",reason=exc.reason,
+                                    emitted_chars=len(emitted_prefix))
+                        repair_payload=middleware.repair_reply_preserving_emitted_prefix(exc.reason,emitted_prefix)
+                    else:
+                        repair_payload=middleware.repair(exc.reason)
+                    await send_progress("repairing")
+                    raw=await self._bridge_repair(identity,model,timeout,response,body=body,
+                                                  payload=repair_payload,
+                                                  live_callback=live_content if live_repair else None,
+                                                  progress_callback=progress_callback)
+                    await send_progress("validating")
                     shape=reply_shape(raw)
                     if trace is not None:trace["bridge_repair_reply_shape"]=shape
                     audit_event("reply_shape",attempt="repair",**reply_diagnostics(raw))
                     message,finish=guarded_parse_reply(raw,body,attempt="repair",emitted=projector.emitted if projector else "")
+                    if prefix_repair:
+                        # Strict parse success alone does not establish
+                        # compatibility with the irrevocable client prefix.
+                        projector.remaining(message["content"])
+                        if trace is not None:trace["bridge_prefix_repair_succeeded"]=True
+                        audit_event("prefix_preserving_repair_finished",outcome="accepted",
+                                    emitted_chars=len(emitted_prefix),
+                                    remaining_chars=len(message["content"])-len(emitted_prefix),
+                                    tool_calls=len(message.get("tool_calls",[])))
                 except BridgeError as repair_error:
+                    if prefix_repair:
+                        audit_event("prefix_preserving_repair_finished",outcome="rejected",
+                                    reason=repair_error.reason,emitted_chars=len(emitted_prefix))
                     if trace is not None:trace["bridge_failure_reason"]=repair_error.reason
                     audit_event("json_validation",attempt="repair",outcome="failed",reason=repair_error.reason,
                                 **parse_error_diagnostics(repair_error))
@@ -1059,11 +1194,30 @@ class APIServer:
                             raw_revisions=projector.revisions,fallback_reason=projector.fallback_reason or
                                 ("no_content_prefix" if not projector.started else None) or
                                 ("no_early_content" if not projector.frames else None))
+            # A single validated assistant batch may contain repeated
+            # identical proposals. Filter once, before assigning SSE indices
+            # or remembering the client-visible history. Keep prior turns
+            # and distinct calls intact; never bypass original validation.
+            if finish=="tool_calls":
+                from .duplicate_tool_guard import filter_calls
+                message,removed=filter_calls(message)
+                if removed:
+                    audit_event("duplicate_tool_guard",removed=removed,
+                                original_count=len(message["tool_calls"])+removed,
+                                forwarded_count=len(message["tool_calls"]))
+                    if (guard_trace:=active_trace.get()) is not None:
+                        guard_trace["bridge_duplicate_tool_calls_removed"]=removed
+                    await send_progress("duplicate_tools")
             trace=active_trace.get()
             if trace is not None:
                 trace.update(bridge_finish_reason=finish,bridge_tool_call_count=len(message.get("tool_calls",[])),
                              bridge_response_chars=len(raw))
             audit_event("text_reply" if plain_text else "json_validation",outcome="valid",finish_reason=finish,tool_call_count=len(message.get("tool_calls",[])))
+            if tool_action_enabled(body):
+                audit_event("tool_action_outcome",finish_reason=finish,
+                            tool_call_count=len(message.get("tool_calls",[])),
+                            post_tool_result=post_tool_turn(body["messages"]))
+            await send_progress("validated")
             conv_id=public_conversation_id(model,d._current_conv_id)
             extra={"conversation_id":conv_id} if conv_id is not None else {}
             if responses_api:
@@ -1076,8 +1230,17 @@ class APIServer:
                     if trace is not None:
                         trace["bridge_delivery_state"] = "buffered"
             elif response is not None:
-                frames=[] if projector is not None and projector.frames else [chunk({"role":"assistant","content":""})]
-                if remaining_content is not None and (remaining_content or not (projector and projector.frames)):
+                # The remaining text is fully validated now. Deliver it
+                # immediately; only tool calls and terminal completion wait
+                # for the owned lease to return. No fake token pacing.
+                tail_written=False
+                if projector is not None and remaining_content:
+                    await send_role()
+                    await write_live_frame(chunk({"content":remaining_content}))
+                    audit_event("validated_content_tail",chars=len(remaining_content))
+                    tail_written=True
+                frames=[] if role_sent else [chunk({"role":"assistant","content":""})]
+                if not tail_written and remaining_content is not None and (remaining_content or not (projector and projector.frames)):
                     frames.append(chunk({"content":remaining_content}))
                 if message.get("refusal") is not None:
                     frames.append(chunk({"refusal":message["refusal"]}))
@@ -1106,6 +1269,16 @@ class APIServer:
             if response is not None:response["send_failed"]=True
             raise
         except Exception as exc:
+            # A fully completed original/repair turn with invalid protocol
+            # output is not an uncertain transport. Preserve the verified
+            # conversation ID for the caller's recovery, including nonstream.
+            trace=active_trace.get()
+            attempts=(trace or {}).get("bridge_attempts",[])
+            if (isinstance(exc,BridgeError) and attempts
+                and all(a.get("outcome")=="complete" for a in attempts)):
+                failed_cid=public_conversation_id(model,d._current_conv_id)
+                if failed_cid is not None:
+                    trace["bridge_failed_conversation_id"]=failed_cid
             if response is None:raise
             response["send_failed"]=True
             if isinstance(exc,RateLimitError):
@@ -1119,9 +1292,18 @@ class APIServer:
             if trace is not None:
                 from .api_audit import error_fields
                 trace["bridge_stream_error"]=error_fields(error)
-            response["bridge_pending_sse"] = (
+            pending_error=(
                 responses_adapter.stream_error(payload["error"]) if responses_api else
                 ("data: " + json.dumps(payload, ensure_ascii=True) + "\n\n").encode())
+            # No extra socket write from the exception handler. Deliver the
+            # status with the terminal error through normal lease finalization.
+            failure_frame=progress_frame("failed")
+            if failure_frame is not None:
+                prefix=[] if role_sent else [chunk({"role":"assistant","content":""})]
+                prefix.append(failure_frame)
+                pending_error=b"".join(("data: "+json.dumps(f,ensure_ascii=True)+"\n\n").encode() for f in prefix)+pending_error
+                audit_event("stream_progress_buffered",**failure_frame["kestrel_progress"])
+            response["bridge_pending_sse"]=pending_error
             if trace is not None:trace["bridge_delivery_state"]="buffered_error"
             return response
 
@@ -1335,7 +1517,7 @@ class APIServer:
         return resp
 
     @staticmethod
-    async def _stream_keepalive(resp,source,interval=15):
+    async def _stream_keepalive(resp,source,interval=15,*,on_tick=None):
         queue=asyncio.Queue(maxsize=1)
         async def produce():
             try:
@@ -1351,6 +1533,7 @@ class APIServer:
                 try:
                     ok,value=await asyncio.wait_for(queue.get(),interval)
                 except TimeoutError:
+                    if on_tick is not None:await on_tick()
                     async with stage_deadline("stream_write",10):
                         await resp.write(b": keepalive\n\n")
                     continue

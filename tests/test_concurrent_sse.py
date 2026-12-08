@@ -76,6 +76,71 @@ class ConcurrentSSE(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 await asyncio.gather(*list(d._pending_send_helpers))
 
+    async def test_terminal_snapshot_recovery_without_resending(self):
+        import time
+        from chatgpt_web2api.kestrel import active_trace
+        d=SimpleNamespace(_current_conv_id=CID,_target_id="tab",_ws=object(),is_connected=True,
+            _foreground_lease=None,_submission_guard=AsyncMock(),_breakers=None,
+            _console_diagnostics=MagicMock(),_assert_owned_tab_required=MagicMock(),
+            _is_url_at_conversation=CDPDriver._is_url_at_conversation,
+            _js_strict=AsyncMock(side_effect=lambda expr,**kw:123.0 if expr=="performance.timeOrigin" else "https://chatgpt.com/c/"+CID),
+            ensure_token=AsyncMock(return_value="fixture"),
+            _js_with_data_strict=AsyncMock(side_effect=[
+                json.dumps({"status":"public_end_turn_pending","mid":OTHER}),
+                json.dumps({"status":"matched","cid":CID,"uid":USER_ID,"mid":OTHER,"text":"verified final"})]))
+        listener=d._identity_listener=IdentityListener(d)
+        listener._ready=True
+        async def cdp(method,args,**kwargs):
+            scope=listener._active_scope
+            post(listener)
+            await asyncio.sleep(.01)
+            n=scope.network
+            scope.observed_status=200
+            n.started=True
+            for event in ({"type":"input_message","input_message":{"id":USER_ID},"conversation_id":CID},
+                {"conversation_id":CID,"message":{"id":OTHER,"author":{"role":"assistant"},
+                  "channel":"final","recipient":"all","status":"in_progress","end_turn":False,
+                  "content":{"content_type":"text","parts":["{"]}}},
+                {"o":"append","p":"/message/content/missing","v":"unverified text fragment"}):
+                n.feed(("data: "+json.dumps(event)+"\n\n").encode())
+            n.feed(b"data: [DONE]\n\n")
+            return {"result":{"result":{"value":{"status":"clicked_unconfirmed"}}}}
+        d._cdp=AsyncMock(side_effect=cdp)
+        token=active_trace.set({"id":"fixture","marks":{"received":time.monotonic()}})
+        try:
+            with patch("chatgpt_web2api.dom_wait.wait_dom",new=AsyncMock(return_value=True)):
+                chunks=[c async for c in CDPDriver.send_and_stream(d,"hello",timeout=8,buffered=True)]
+            self.assertEqual(chunks[-1].final_text,"verified final")
+            self.assertEqual(chunks[-1].finish_reason,"stop")
+            self.assertEqual(d._cdp.await_count,1)
+            self.assertEqual(d._js_with_data_strict.await_count,2)
+            self.assertTrue(active_trace.get()["bridge_terminal_recovered"])
+        finally:active_trace.reset(token)
+        await asyncio.gather(*list(d._pending_send_helpers))
+
+    async def test_rate_limit_retry_after_from_original_post_before_and_after_identity(self):
+        from chatgpt_web2api.cdp_driver import RateLimitError
+        for late in (False,True):
+            with self.subTest(late=late):
+                d=SimpleNamespace(_current_conv_id=None,_target_id="tab",_ws=object(),is_connected=True,
+                    _foreground_lease=None,_submission_guard=AsyncMock(),_breakers=None,
+                    _console_diagnostics=MagicMock(),_assert_owned_tab_required=MagicMock())
+                listener=d._identity_listener=IdentityListener(d)
+                listener._ready=True
+                async def cdp(method,args,**kwargs):
+                    post(listener)
+                    if late:
+                        await asyncio.sleep(.02)
+                    listener._on_response_received({"params":{"requestId":"wire-1",
+                        "response":{"status":429,"headers":{"Retry-After":"127"}}}})
+                    return {"result":{"result":{"value":{"status":"clicked_unconfirmed"}}}}
+                d._cdp=AsyncMock(side_effect=cdp)
+                with patch("chatgpt_web2api.dom_wait.wait_dom",new=AsyncMock(return_value=True)):
+                    with self.assertRaises(RateLimitError) as ctx:
+                        async for _ in CDPDriver.send_and_stream(d,"hello",timeout=4):pass
+                    self.assertEqual(ctx.exception.retry_after,127)
+                    self.assertEqual(d._cdp.await_count,1)
+
     async def test_invalid_identity_and_no_done_fail_closed(self):
         for case in ("input_mismatch", "conversation_mismatch", "multiple", "no_done", "socket_drift"):
             with self.subTest(case=case):
@@ -118,3 +183,26 @@ class ConcurrentSSE(unittest.IsolatedAsyncioTestCase):
             uuid=await asyncio.wait_for(listener.wait_for_captured_uuid(timeout=5),.2)
             self.assertEqual(uuid,USER_ID)
             scope.close()
+
+    async def test_upstream_413_is_classified_without_replay(self):
+        for early in (True,False):
+            with self.subTest(early=early):
+                d=SimpleNamespace(_current_conv_id=None,_target_id="tab",_ws=object(),is_connected=True,
+                    _foreground_lease=None,_submission_guard=AsyncMock(),_breakers=None,
+                    _console_diagnostics=MagicMock(),_assert_owned_tab_required=MagicMock())
+                listener=d._identity_listener=IdentityListener(d)
+                listener._ready=True
+                async def cdp(method,args,**kwargs):
+                    scope=listener._active_scope
+                    post(listener)
+                    if not early:await asyncio.sleep(0)
+                    listener._on_response_received({"params":{"requestId":"wire-1","response":{"status":413}}})
+                    return {"result":{"result":{"value":{"status":"clicked_unconfirmed"}}}}
+                d._cdp=AsyncMock(side_effect=cdp)
+                with patch("chatgpt_web2api.dom_wait.wait_dom",new=AsyncMock(return_value=True)):
+                    with self.assertRaises(NetworkReplyError) as ctx:
+                        async for _ in CDPDriver.send_and_stream(d,"hello",timeout=1):
+                            self.fail("rejected response delivered")
+                self.assertEqual(ctx.exception.reason,"upstream_payload_too_large")
+                self.assertEqual(d._cdp.await_count,1)
+                await asyncio.gather(*list(d._pending_send_helpers))

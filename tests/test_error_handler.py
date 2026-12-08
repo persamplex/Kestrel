@@ -27,6 +27,7 @@ ERRORS=[
     (NetworkReplyError("message_identity_unverified:send_helper_submission_timeout"),504,"send_message_timeout"),
     (NetworkReplyError("message_identity_unverified:no_send_post"),502,"send_message_unverified"),
     (NetworkReplyError("stream_timeout"),504,"response_timeout"),
+    (NetworkReplyError("upstream_payload_too_large"),413,"upstream_payload_too_large"),
     (CDPReconnectError("secret ignored"),503,"browser_disconnected"),
     (ConnectionResetError(),503,"browser_disconnected"),
     (CDPJSError("secret ignored"),502,"browser_javascript_error"),
@@ -140,7 +141,13 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("[DONE]",raw)
         r=await self.post({**BODY,"stream":False,"broken":True})
         self.assertEqual(r.status,422)
-        self.assertEqual((await r.json())["error"]["code"],"duplicate_failed_request")
+        error=(await r.json())["error"]
+        self.assertEqual(error["code"],"duplicate_failed_request")
+        self.assertEqual(error["original_error_code"],"browser_disconnected")
+        self.assertEqual(error["original_request_id"],"upstream-fixture")
+        self.assertIsNone(error["original_message_submitted"])
+        self.assertFalse(error["message_submitted"])
+        self.assertGreater(error["remaining_seconds"],0)
         self.assertEqual(self.calls,1)
 
     async def test_stream_success_and_known_failure_unchanged(self):
@@ -151,5 +158,80 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         r=await self.post({**BODY,"stream":False})
         self.assertEqual(await r.json(),{"ok":True})
         self.assertEqual(self.calls,3)
+
+class GatewayReadinessTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.config=Config()
+        self.config.server.api_keys=["fixture-key"]
+        self.pages=[]
+        self.flags={}
+        self.backend_state="not_ready"
+        self.probes=[]
+        async def targets(req):return web.json_response(self.pages)
+        async def ready(req):
+            self.assertEqual(req.headers.get("Authorization"),AUTH["Authorization"])
+            return web.json_response({"ready":self.backend_state=="accepting",
+                "accepting_requests":self.backend_state=="accepting"},status=200 if self.backend_state=="accepting" else 503)
+        app=web.Application()
+        app.router.add_get("/json/list",targets)
+        app.router.add_get("/ready",ready)
+        self.server=TestServer(app)
+        await self.server.start_server()
+        self.config.chrome.cdp_port=self.server.port
+        self.gateway=Gateway(self.config,self.server.port)
+        self.gateway.session=ClientSession()
+        self.addAsyncCleanup(self.gateway.session.close)
+        self.addAsyncCleanup(self.server.close)
+        async def probe(ws,method,params):
+            self.probes.append(ws)
+            self.assertEqual(method,"Runtime.evaluate")
+            value=self.flags[ws]
+            if isinstance(value,Exception):raise value
+            return {"result":{"value":value}}
+        self.patcher=patch("chatgpt_web2api.server_login.cdp_command",side_effect=probe)
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    def tabs(self,*states):
+        self.pages=[{"type":"page","url":"https://chatgpt.com/","webSocketDebuggerUrl":str(i)}
+            for i,_ in enumerate(states)]
+        values={"ready":{"origin":True,"signed_in":True,"composer":True},
+                "loading":{"origin":True,"composer":False},
+                "login":{"origin":True,"login":True},
+                "challenge":{"origin":True,"challenge":True},
+                "unknown":RuntimeError("probe failed")}
+        self.flags={str(i):values[k] for i,k in enumerate(states)}
+        self.probes.clear()
+
+    async def test_ready_tab_wins_over_first_loading_or_blocked(self):
+        for states in (("loading","ready"),("login","ready"),("challenge","ready"),("unknown","ready")):
+            self.tabs(*states)
+            code,_,present=await self.gateway.browser_status()
+            self.assertEqual(code,"api_backend_unavailable")
+            self.assertTrue(present)
+            self.assertEqual(set(self.probes),{"0","1"})
+
+    async def test_no_ready_tab_requires_complete_observation(self):
+        for states,expected in [(("loading","loading"),"page_not_ready"),
+                (("login","login"),"auth_required"),(("challenge","challenge"),"cloudflare_challenge"),
+                (("login","challenge"),"browser_readiness_unverified"),
+                (("loading","unknown"),"browser_readiness_unverified"),((),"page_not_ready")]:
+            self.tabs(*states)
+            self.assertEqual((await self.gateway.browser_status())[0],expected)
+
+    async def test_recovered_backend_not_mislabeled_browser_failure(self):
+        self.tabs("loading")
+        self.backend_state="accepting"
+        from types import SimpleNamespace
+        r=await self.gateway.unavailable(SimpleNamespace(headers=AUTH,path="/v1/chat/completions"),"fixture")
+        error=json.loads(r.text)["error"]
+        self.assertEqual(r.status,503)
+        self.assertEqual(error["code"],"api_backend_unavailable")
+        self.assertEqual(error["backend_readiness"],"accepting")
+        self.assertFalse(error["message_submitted"])
+        self.assertFalse(error["retryable"])
+        self.backend_state="not_ready"
+        r=await self.gateway.unavailable(SimpleNamespace(headers=AUTH,path="/v1/chat/completions"),"fixture")
+        self.assertEqual(json.loads(r.text)["error"]["code"],"page_not_ready")
 
 if __name__=="__main__":unittest.main()

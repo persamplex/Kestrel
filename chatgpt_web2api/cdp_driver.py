@@ -163,7 +163,12 @@ class RateLimitError(RuntimeError):
         self,
         message: str | None = None,
         retry_after: int = RATE_LIMIT_DEFAULT_RETRY_AFTER,
+        *, source: str | None = None, retry_after_estimated: bool = False,
+        not_submitted: bool = False,
     ) -> None:
+        self.source=source
+        self.retry_after_estimated=retry_after_estimated
+        self.not_submitted=not_submitted
         if message is None:
             message = f"ChatGPT rate limit reached (Too many requests). Retry in {retry_after}s."
         super().__init__(message)
@@ -1407,9 +1412,14 @@ class CDPDriver:
             f"const route=u.origin==='https://chatgpt.com'&&parts.some((x,i)=>x==='c'&&parts[i+1]==={target});"
             "const turns=[...document.querySelectorAll('[data-message-author-role=user],[data-message-author-role=assistant],[data-turn-key]')];"
             "return {route,document_ready:document.readyState!=='loading',"
+            "page_visible:document.visibilityState==='visible',focused:document.hasFocus(),"
+            "ready_state:document.readyState,"
+            "login_visible:[...document.querySelectorAll('a[href*=\"/auth/login\"],button[data-testid=login-button]')].some(visible),"
+            "draft_present:[...document.querySelectorAll(" + json.dumps(COMPOSER_SELECTOR + ", " + COMPOSER_FALLBACK_SELECTOR) + ")].filter(visible).some(x=>(x.isContentEditable||x.tagName==='TEXTAREA')&&!!(x.tagName==='TEXTAREA'?x.value:x.textContent||'').trim()),"
+            "hidden_composer_text:[...document.querySelectorAll(" + json.dumps(COMPOSER_SELECTOR + ", " + COMPOSER_FALLBACK_SELECTOR) + ")].some(x=>!visible(x)&&!!(x.value||x.textContent||'').trim()),"
             f"document_changed:{'true' if old_document is None else 'performance.timeOrigin!=='+json.dumps(old_document)},"
             "editor_present:!!e,editor_editable:!!e&&(e.isContentEditable||e.tagName==='TEXTAREA')&&!e.matches(':disabled,[aria-disabled=true],[readonly]'),"
-            "editor_empty:!!e&&!(e.value||e.textContent||'').trim(),"
+            "editor_empty:!!e&&!(e.tagName==='TEXTAREA'?e.value:e.textContent||'').trim(),"
             "history_visible:turns.some(x=>visible(x)&&!!x.innerText.trim()),"
             "idle:!document.querySelector('[data-testid=stop-button]'),"
             "signed_in:!!document.querySelector('button[aria-label=\"Select ChatGPT model\"]'),"
@@ -1417,37 +1427,152 @@ class CDPDriver:
         )
 
     async def navigate_conversation(self, conversation_id: str) -> None:
-        """Reuse only a verified idle conversation; otherwise verify navigation."""
-        from .dom_wait import wait_dom
+        """Verify the requested chat; at most one safe pre-send cold reload."""
+        from .navigation_watch import NavigationWatch
         from .model_modes import ID_RE
         if not isinstance(conversation_id,str) or not ID_RE.fullmatch(conversation_id):
             raise ValueError("Invalid conversation ID")
-        started = time.monotonic()
-        self._current_conv_id = None
-        probe = self._conversation_readiness_probe(conversation_id)
-        state = await self._js_strict("(" + probe + ")()", timeout=5)
-        reuse = isinstance(state,dict) and state.get("route") is True
-        if not reuse:
-            old_document = await self._js_strict("performance.timeOrigin")
-            url = f"https://chatgpt.com/c/{conversation_id}"
-            nav = await self._cdp("Page.navigate", {"url": url}, _retry=False)
-            if "error" in nav or nav.get("result", {}).get("errorText"):
+        watch=NavigationWatch(self,conversation_id)
+        self._navigation_watch=watch
+        try:
+            await CDPDriver._navigate_conversation_verified(self,conversation_id,watch)
+        finally:
+            watch.close()
+            if self._navigation_watch is watch:self._navigation_watch=None
+
+    async def _navigate_conversation_verified(self, conversation_id, watch):
+        from .dom_wait import wait_dom
+        from .model_modes import ID_RE
+        from .kestrel import active_trace,audit_event
+        import os
+        if not isinstance(conversation_id,str) or not ID_RE.fullmatch(conversation_id):
+            raise ValueError("Invalid conversation ID")
+        started=time.monotonic()
+        # Let saved history hydrate on the requested route before a safe
+        # reload. Reloading after only 12s can discard an ongoing hydration.
+        # The enclosing navigation stage is bounded at 55 seconds.
+        deadline=started+50
+        self._current_conv_id=None
+        target,socket=self.target_id,self._ws
+        required=("route","document_ready","document_changed","editor_present","editor_editable",
+                  "editor_empty","history_visible","idle","signed_in","no_challenge")
+        observed=required+("page_visible","focused","login_visible","draft_present","hidden_composer_text")
+        attempt=0
+        def report(phase,state=None,**extra):
+            flags={k:state.get(k) if isinstance(state,dict) and type(state.get(k)) is bool else None for k in observed}
+            ready_state=state.get("ready_state") if isinstance(state,dict) else None
+            if ready_state not in ("loading","interactive","complete"):ready_state=None
+            audit_event("navigation_guard",phase=phase,attempt=attempt,
+                        elapsed_ms=round((time.monotonic()-started)*1000,3),
+                        flags=flags,ready_state=ready_state,**extra)
+        def remaining(cap):
+            left=deadline-time.monotonic()
+            if left<=0:raise RuntimeError("Conversation readiness deadline exceeded")
+            return min(cap,left)
+        def identity():
+            watch.check()
+            if self.target_id!=target or self._ws is not socket:
+                raise RuntimeError("Navigation target or transport changed")
+        async def read(probe,cap=3):
+            identity()
+            state=await self._js_strict("("+probe+")()",timeout=remaining(cap))
+            identity()
+            return state
+        def ready(state):
+            return isinstance(state,dict) and all(state.get(k) is True for k in required)
+        async def navigate():
+            identity()
+            old=await self._js_strict("performance.timeOrigin",timeout=remaining(3))
+            if type(old) not in (int,float):
+                raise RuntimeError("Navigation document identity unavailable")
+            identity()
+            watch.arm()
+            nav=await self._cdp("Page.navigate",{"url":"https://chatgpt.com/c/"+conversation_id},
+                                timeout=remaining(4),_retry=False)
+            identity()
+            if "error" in nav or nav.get("result",{}).get("errorText"):
                 raise RuntimeError("Browser navigation failed")
-            probe = self._conversation_readiness_probe(conversation_id, old_document)
-        required = ("route","document_changed","editor_present","editor_editable",
-                    "editor_empty","history_visible","idle","signed_in","no_challenge")
-        predicate = "()=>{const s=(" + probe + ")();return " + "&&".join("s."+k+"===true" for k in required) + ";}"
-        if not (reuse and all(state.get(k) is True for k in required)):
-            if not await wait_dom(self, predicate, timeout=30):
-                state = await self._js_strict("(" + probe + ")()", timeout=3)
-                failed = [k for k in required if not isinstance(state,dict) or state.get(k) is not True]
-                logger.warning("Conversation readiness failed: %s", ",".join(failed) or "unstable")
+            return self._conversation_readiness_probe(conversation_id,old)
+        probe=self._conversation_readiness_probe(conversation_id)
+        state=await read(probe,5)
+        reuse=isinstance(state,dict) and state.get("route") is True
+        report("initial",state,reused=reuse)
+        guard_enabled=os.getenv("KESTREL_NAVIGATION_GUARD","1")=="1"
+        initial_lease=getattr(self,"_foreground_lease",None)
+        cold_retry=(guard_enabled and not reuse and self.has_owned_target is True
+                    and initial_lease is not None and getattr(initial_lease,"released",True) is False)
+        # No reload if the same chat already existed: preserve any drafts
+        # or running turn. An unrelated old page with a known draft or busy
+        # generation must not be navigated either.
+        if not reuse:
+            if isinstance(state,dict) and (state.get("draft_present") is True or state.get("idle") is False
+                    or state.get("login_visible") is True or state.get("no_challenge") is False):
+                report("rejected",state,reason="unsafe_current_page",retry=False)
                 await self._raise_page_blocker()
-                raise RuntimeError("Conversation readiness failed: " + (", ".join(failed) or "unstable"))
-        if not self._is_url_at_conversation(await self._js_strict("location.href"), conversation_id):
+                raise RuntimeError("Conversation navigation unsafe on current page")
+            attempt=1
+            probe=await navigate()
+        while True:
+            if not (reuse and attempt==0 and ready(state)):
+                predicate="()=>{const s=("+probe+")();return "+"&&".join("s."+k+"===true" for k in required)+";}"
+                window=(27 if attempt==1 else 16) if cold_retry else 40
+                wait_budget=min(window,max(.01,remaining(50)-3))
+                await watch.wait(wait_dom(self,predicate,timeout=wait_budget))
+                # Always read fresh flags, even if the observer reported ready.
+                state=await read(probe)
+            report("checked",state,reused=reuse)
+            if ready(state):
+                break
+            failed=[k for k in required if not isinstance(state,dict) or state.get(k) is not True]
+            logger.warning("Conversation readiness failed: %s",",".join(failed) or "unstable")
+            await self._raise_page_blocker()
+            watch.check()
+            # Retry only a known requested route with no draft, no active
+            # generation, no login/challenge and a verified owned socket.
+            # No retry on wrong route, missing evidence or transport failure.
+            lease=getattr(self,"_foreground_lease",None)
+            trace=active_trace.get() or {}
+            submitted="send_attempt" in trace.get("marks",{})
+            safe=(cold_retry and attempt==1 and not submitted and lease is not None
+                  and getattr(lease,"released",True) is False and getattr(lease,"target",None)==target
+                  and lease is initial_lease
+                  and isinstance(state,dict) and state.get("route") is True
+                  and state.get("document_changed") is True and state.get("document_ready") is True
+                  and state.get("idle") is True and state.get("no_challenge") is True
+                  and state.get("login_visible") is False and state.get("draft_present") is False
+                  and state.get("page_visible") is True and state.get("focused") is True
+                  and (state.get("editor_empty") is True or
+                       (state.get("editor_present") is False and state.get("hidden_composer_text") is not True))
+                  and watch.status is None and deadline-time.monotonic()>5)
+            if not safe:
+                report("rejected",state,failed=failed,retry=False)
+                error=RuntimeError("Conversation readiness failed: "+(",".join(failed) or "unstable"))
+                error.navigation_failed_checks=failed
+                error.navigation_attempts=attempt
+                error.conversation_id=conversation_id
+                raise error
+            identity()
+            from .rest_owned_pool import BackgroundLease,ForegroundLease
+            if isinstance(lease,BackgroundLease):
+                lease.assert_identity()
+            elif not isinstance(lease,ForegroundLease) or not self.has_owned_target:
+                raise RuntimeError("Navigation retry lease unavailable")
+            lease.gate.guard.check()
+            # Also check recognized rate-limit/login/challenge notices; a
+            # missing composer is expected on this recovery path.
+            await lease.gate.guard.observe_browser(self)
+            identity()
+            report("retry",state,failed=failed,retry=True)
+            attempt=2
+            probe=await navigate()
+            reuse=False
+        identity()
+        if not self._is_url_at_conversation(await self._js_strict("location.href",timeout=remaining(3)),conversation_id):
             raise RuntimeError("Requested conversation displaced")
-        self._current_conv_id = conversation_id
-        logger.info("Conversation ready in %.3fs (reused=%s)",time.monotonic()-started,reuse)
+        identity()
+        self._current_conv_id=conversation_id
+        report("ready",state,reused=reuse)
+        logger.info("Conversation ready in %.3fs (reused=%s attempts=%d)",time.monotonic()-started,reuse,attempt)
 
     @staticmethod
     def _is_url_at_conversation(url: str, conversation_id: str) -> bool:
@@ -1735,6 +1860,9 @@ class CDPDriver:
                 raise CloudflareChallengeError()
             if flags.get("login") is True:
                 raise AuthExpiredError()
+            notice=flags.get("notice","")
+            if isinstance(notice,str) and is_rate_limited_text(notice):
+                raise RateLimitError.from_text(notice)
 
     async def send_and_stream(
         self,
@@ -1745,6 +1873,7 @@ class CDPDriver:
         model: str | None = None,
         buffered: bool = False,
         live: bool = False,
+        literal: bool = False,
     ) -> AsyncIterator[StreamChunk]:
         """Submit once and consume only the correlated original network stream."""
         from .kestrel import mark, audit_event, measure_phase, mark_label, active_trace
@@ -1758,6 +1887,7 @@ class CDPDriver:
         helper_task=None
         helper_outcome=None
         helper_report={}
+        ui_rate_error=None
         trace=active_trace.get()
         request_id=trace["id"] if trace else None
         if self._identity_listener is None or not await self._identity_listener.reenable_if_stale():
@@ -1782,8 +1912,10 @@ class CDPDriver:
                 )
             if capture_scope is None:
                 raise NetworkReplyError("network_listener_unavailable")
+            capture_scope.literal_composer=literal
+            capture_scope.network.preserve_live_boundaries=bool(live and buffered)
             st=capture_scope.send_trace
-            st.update(target=self._target_id,input_chars=len(text),
+            st.update(literal_composer=literal,target=self._target_id,input_chars=len(text),
                 listener_ready_ms=round((listener_ready_at-send_started)*1000,3),
                 editor_ready_ms=round((editor_ready_at-listener_ready_at)*1000,3))
             if st.enabled:
@@ -1811,7 +1943,15 @@ class CDPDriver:
             # Audit mode intentionally keeps the existing one-call path.
             from .input_guard import mode as input_guard_mode
             strict_input = input_guard_mode()=="strict"
-            if strict_input:
+            if literal:
+                from .literal_composer import wrap_expression
+                expected_arg="traceExpected" if capture_scope.send_trace.enabled else json.dumps(text,ensure_ascii=True)
+                # Use the local expected binding rather than embedding the
+                # caller text a second time in the send expression.
+                guarded_send=expression.replace("window.sendMessage("+expected_arg+",","window.sendMessage(expected,",1).replace("timeout:"+str(helper_timeout_ms)+",replaceDraft", "timeout:guardRemaining,replaceDraft",1)
+                expression=wrap_expression(expected_arg,helper_timeout_ms,guarded_send,
+                    defer_disabled=foreground is not None and bool(getattr(self,"has_owned_target",False)))
+            elif strict_input:
                 guard_expression = """(async(expected)=>{
 const origin=performance.timeOrigin,path=location.pathname;
 const start=performance.now();
@@ -1887,7 +2027,32 @@ finally{clearInterval(poll);t.max_timer_lag_ms=Math.max(0,lag);mo.disconnect();w
             async def submit_once():
                 # No reconnect/replay: a transport failure cannot prove that
                 # the browser did not submit. The scoped SSE remains authoritative.
-                nonlocal helper_outcome,helper_report
+                nonlocal helper_outcome,helper_report,ui_rate_error
+                from .identity_listener import CaptureResult
+                from .send_limit import detect
+                deferred_no_send=False
+                def can_inspect():
+                    return (foreground is not None and not capture_scope._closed
+                            and capture_scope.send_posts==0 and self.is_connected
+                            and self._ws is original_socket and self._target_id==capture_scope.target_id
+                            and time.monotonic()<deadline)
+                def confirmed_limit(found):
+                    nonlocal ui_rate_error
+                    ui_rate_error=RateLimitError("ChatGPT message limit reached.",
+                        retry_after=found["retry_after"],source=found["source"],
+                        retry_after_estimated=found["retry_after_estimated"],not_submitted=True)
+                    if trace is not None:
+                        # Keep a previous completed turn (e.g. format repair)
+                        # distinct from this verified unsent attempt.
+                        attempt=trace.get("_bridge_active_attempt")
+                        if attempt is not None:attempt["submission_state"]="not_submitted"
+                        if "submitted" not in trace.get("marks",{}):trace["ui_rate_limit_no_send"]=True
+                    capture_scope.send_trace.update(ui_rate_limit=True,**found)
+                    audit_event("rate_limit_detected",**found,message_submitted=False)
+                    logger.warning("SEND_RATE_LIMIT request_id=%s target=%s source=%s retry_after=%s estimated=%s",
+                        request_id,capture_scope.target_id,found["source"],found["retry_after"],found["retry_after_estimated"])
+                    capture_scope.capture_reason="ui_rate_limit"
+                    capture_scope._resolve(CaptureResult(reason="ui_rate_limit"))
                 try:
                     capture_scope.send_trace.mark("helper_dispatch")
                     reply=await self._cdp("Runtime.evaluate",{"expression":expression,"awaitPromise":True,
@@ -1898,10 +2063,51 @@ finally{clearInterval(poll);t.max_timer_lag_ms=Math.max(0,lag);mo.disconnect();w
                         helper_report={"status":status,"helper_code":status.upper()}
                     else:
                         value=reply.get("result",{}).get("result",{}).get("value")
+                        if (literal and isinstance(value,dict) and value.get("literalDeferred") is True
+                            and value.get("sent") is False and value.get("verified") is True
+                            and value.get("literalDraftVerified") is True):
+                            # The first command only inserted/verified the draft.
+                            # Read the disabled Send tooltip before the *sole*
+                            # real send; never resume after a POST or scope drift.
+                            from .literal_composer import resume_expression
+                            deferred_no_send=True
+                            doc,path=value.get("literalDocument"),value.get("literalPath")
+                            found=await detect(self,foreground) if can_inspect() else None
+                            if found and can_inspect():
+                                confirmed_limit(found)
+                                value={**value,"status":"failed","success":False,"code":"MESSAGE_LIMIT_REACHED"}
+                            elif (can_inspect() and type(doc) in (int,float) and isinstance(path,str)
+                                  and path.startswith("https://chatgpt.com/")):
+                                await foreground.verify()
+                                remaining_ms=int(min(deadline-time.monotonic(),helper_timeout_ms/1000-(time.monotonic()-helper_started))*1000)
+                                if can_inspect() and remaining_ms>=1000:
+                                    deferred_no_send=False
+                                    reply=await self._cdp("Runtime.evaluate",{"expression":resume_expression(text,doc,path,remaining_ms),
+                                        "awaitPromise":True,"returnByValue":True,"timeout":remaining_ms+9000},
+                                        timeout=remaining_ms/1000+10,_retry=False)
+                                    value=reply.get("result",{}).get("result",{}).get("value")
+                                else:
+                                    value={"status":"failed","success":False,"sent":False,"code":"TIMEOUT","stage":"waiting_for_send"}
+                            else:
+                                value={"status":"failed","success":False,"sent":False,"code":"LITERAL_COMPOSER_DRAFT_MISMATCH"}
+                        # Nonliteral sends and late UI limits may also return
+                        # a definite unsent helper failure. Never hover after
+                        # a click/POST or while a real helper is still running.
+                        if (ui_rate_error is None and isinstance(value,dict) and value.get("sent") is False
+                            and value.get("stage")=="waiting_for_send" and can_inspect()):
+                            found=await detect(self,foreground)
+                            if found and can_inspect():confirmed_limit(found)
                         capture_scope.send_trace.mark("helper_return")
                         capture_scope.send_trace.helper(value)
                         helper_report=send_report(value)
                         status=helper_report["status"]
+                        if literal and isinstance(value,dict):
+                            from .identity_listener import CaptureResult
+                            code=value.get("code")
+                            if (isinstance(code,str) and code.startswith("LITERAL_COMPOSER_")
+                                    and value.get("sent") is False and capture_scope.send_posts==0):
+                                capture_scope.capture_reason="literal_composer_draft_unverified"
+                                capture_scope._resolve(CaptureResult(reason=capture_scope.capture_reason))
                         if strict_input and isinstance(value,dict):
                             from .identity_listener import CaptureResult
                             if (value.get("code") in ("INPUT_GUARD_DRAFT_MISMATCH","INPUT_GUARD_DRAFT_UNVERIFIED")
@@ -1911,6 +2117,15 @@ finally{clearInterval(poll);t.max_timer_lag_ms=Math.max(0,lag);mo.disconnect();w
                 except asyncio.CancelledError:
                     logger.warning("SEND_HELPER request_id=%s target=%s status=cancelled",request_id,capture_scope.target_id)
                     raise
+                except RateLimitError as exc:
+                    # Only the deferred pre-send lease verification can raise
+                    # this inside submit_once. No actual send was invoked.
+                    if deferred_no_send and can_inspect():
+                        confirmed_limit({"source":getattr(exc,"source",None) or "account_cooldown",
+                                         "retry_after":exc.retry_after,
+                                         "retry_after_estimated":getattr(exc,"retry_after_estimated",False)})
+                    status="failed"
+                    helper_report={"status":status,"helper_code":"MESSAGE_LIMIT_REACHED","sent":False}
                 except TimeoutError:
                     status="submission_timeout"
                     helper_report={"status":status,"helper_code":"TIMEOUT"}
@@ -1936,8 +2151,8 @@ finally{clearInterval(poll);t.max_timer_lag_ms=Math.max(0,lag);mo.disconnect();w
             # Never gate verified SSE delivery on the JavaScript Promise.
             mark("send_attempt")
             helper_task=asyncio.create_task(submit_once())
-            # The task may outlive this generator. It can only await the one
-            # already-issued CDP command and log its result; no further UI work.
+            # A deferred unsent draft may resume only while its capture
+            # scope, owned lease and original session remain active.
             pending=getattr(self,"_pending_send_helpers",None)
             if pending is None:
                 pending=self._pending_send_helpers=set()
@@ -1952,11 +2167,15 @@ finally{clearInterval(poll);t.max_timer_lag_ms=Math.max(0,lag);mo.disconnect();w
             if capture_scope.observed_status==401:
                 raise AuthExpiredError()
             if capture_scope.observed_status==429:
-                raise RateLimitError("Upstream rate limited")
+                raise RateLimitError("Upstream rate limited",retry_after=capture_scope.observed_retry_after or RATE_LIMIT_DEFAULT_RETRY_AFTER)
+            if capture_scope.observed_status==413:
+                raise NetworkReplyError("upstream_payload_too_large",capture_scope.observed_request_id)
             if capture_scope.observed_status==403:
                 await self._raise_page_blocker()
                 raise NetworkReplyError("upstream_forbidden",capture_scope.observed_request_id)
             if not captured_uuid:
+                if ui_rate_error is not None and capture_scope.send_posts==0:
+                    raise ui_rate_error
                 if not self.is_connected:
                     raise CDPReconnectError("Browser disconnected during submission")
                 reason=capture_scope.network.failed or capture_scope.capture_reason or "unknown"
@@ -1994,12 +2213,19 @@ finally{clearInterval(poll);t.max_timer_lag_ms=Math.max(0,lag);mo.disconnect();w
             if capture_scope.observed_status==401:
                 raise AuthExpiredError()
             if capture_scope.observed_status==429:
-                raise RateLimitError("Upstream rate limited")
+                raise RateLimitError("Upstream rate limited",retry_after=capture_scope.observed_retry_after or RATE_LIMIT_DEFAULT_RETRY_AFTER)
+            if capture_scope.observed_status==413:
+                raise NetworkReplyError("upstream_payload_too_large",capture_scope.observed_request_id)
             if capture_scope.observed_status==403:
                 await self._raise_page_blocker()
                 raise NetworkReplyError("upstream_forbidden",capture_scope.observed_request_id)
             if not self.is_connected or self._ws is not original_socket:
                 raise NetworkReplyError("browser_disconnected",capture_scope.observed_request_id,n.conversation_id)
+            recovered=False
+            if result is None and n.recovery_eligible(captured_uuid):
+                from .terminal_recovery import reconcile_terminal_public_snapshot
+                result=await reconcile_terminal_public_snapshot(self,n,capture_scope,captured_uuid,original_socket,deadline)
+                recovered=result is not None
             if (not result or self._target_id!=capture_scope.target_id or self._ws is not original_socket
                     or capture_scope.send_posts!=1 or not capture_scope.observed_request_id):
                 reason=n.failed or "network_identity_unverified"
@@ -2013,10 +2239,15 @@ finally{clearInterval(poll);t.max_timer_lag_ms=Math.max(0,lag);mo.disconnect();w
                 trace["sse_done_wall_ns"]=n.done_wall_ns
                 trace["sse_done_monotonic"]=n.done_at
                 trace["sse_network_request_id"]=capture_scope.observed_request_id
+                if recovered:trace["bridge_terminal_recovered"]=True
             verified_at=time.time_ns()
             audit_event("network_reply_complete",conversation_id=cid,network_request_id=capture_scope.observed_request_id,
-                        bytes=n.bytes,source="sse",sse_done_wall_ns=n.done_wall_ns,
-                        verified_wall_ns=verified_at,helper_status=helper_outcome or "pending")
+                        bytes=n.bytes,source="conversation_recovery" if recovered else "sse",sse_done_wall_ns=n.done_wall_ns,
+                        verified_wall_ns=verified_at,helper_status=helper_outcome or "pending",
+                        ignored_nonpublic_patches=n.ignored_nonpublic_patches,
+                        deferred_content_patches=n.deferred_content_patches,
+                        recovered_content_snapshots=n.recovered_content_snapshots,**n.live_diagnostics())
+            capture_scope.send_trace.update(**n.live_diagnostics())
             logger.info("Network reply verified request_id=%s network_request_id=%s sse_done_wall_ns=%s verified_wall_ns=%s helper_status=%s bytes=%s target=%s",
                         request_id,capture_scope.observed_request_id,n.done_wall_ns,verified_at,helper_outcome or "pending",n.bytes,self._target_id)
             logger.info("NETWORK_PHASE target=%s stage=sse_done wait_ms=%.3f stream_ms=%s first_event_ms=%s",
@@ -2026,13 +2257,30 @@ finally{clearInterval(poll);t.max_timer_lag_ms=Math.max(0,lag);mo.disconnect();w
             if not buffered: yield StreamChunk(delta=answer)
             yield StreamChunk(delta="",finish_reason="stop",final_text=answer if buffered else None)
         except NetworkReplyError as exc:
-            audit_event("network_reply_error",reason=exc.reason,network_request_id=exc.network_request_id,conversation_id=exc.conversation_id)
+            # Headers can arrive after identity resolves but during the
+            # stream wait. Preserve the upstream cooldown in either race.
+            if capture_scope is not None and capture_scope.observed_status==429:
+                raise RateLimitError("Upstream rate limited",retry_after=capture_scope.observed_retry_after or RATE_LIMIT_DEFAULT_RETRY_AFTER) from exc
+            details=dict(capture_scope.network.error_details) if capture_scope is not None else {}
+            if capture_scope is not None:
+                n=capture_scope.network
+                details.update(ignored_nonpublic_patches=n.ignored_nonpublic_patches,
+                               deferred_content_patches=n.deferred_content_patches,
+                               recovered_content_snapshots=n.recovered_content_snapshots)
+            exc.sse_details=details
+            if (trace is not None and capture_scope is not None and capture_scope.send_posts==1
+                    and capture_scope.observed_status==200 and "submitted" in trace.get("marks",{})
+                    and exc.conversation_id and capture_scope.network.conversation_id==exc.conversation_id):
+                trace["bridge_uncertain_conversation_id"]=exc.conversation_id
+            audit_event("network_reply_error",reason=exc.reason,network_request_id=exc.network_request_id,conversation_id=exc.conversation_id,**details)
             logger.warning("Network reply failed request_id=%s target=%s reason=%s network_request_id=%s helper_status=%s",
                            request_id,self._target_id,exc.reason,exc.network_request_id,helper_outcome or "pending")
             raise
         finally:
             self._console_diagnostics.end()
             if capture_scope is not None:
+                if trace is not None and capture_scope.input_integrity_unverified:
+                    trace["bridge_catalog_input_unverified"]=True
                 capture_scope.close()
 
     async def _fetch_text_for_turn(self, conversation_id: str, anchor):

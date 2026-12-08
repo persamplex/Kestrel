@@ -361,11 +361,12 @@ class Runtime:
                 sample["request_shape"]=trace["request_shape"]
             sample.update(_audit_response(response))
             sample.update(trace.get("bridge_stream_error",{}))
-            for key in ("json_bridge","bridge_ignored_parameters","bridge_ignored_message_fields","bridge_invalid_first_response","bridge_repair_attempted","bridge_repair_succeeded",
+            for key in ("json_bridge","bridge_ignored_parameters","bridge_ignored_message_fields","bridge_invalid_first_response","bridge_repair_attempted","bridge_repair_succeeded","bridge_prefix_repair_attempted","bridge_prefix_repair_succeeded",
                         "bridge_validation","bridge_attempts","bridge_finish_reason","bridge_tool_call_count","bridge_response_chars","bridge_live_content_chars","bridge_live_content_frames","stream_guard_attempts","bridge_delivery_state","bridge_sse_done_written","bridge_initial_reply_shape","bridge_repair_reply_shape","bridge_initial_failure_reason","bridge_failure_reason"):
                 if key in trace:sample[key]=trace[key]
             sample["http_status"]=response.status if response is not None else trace.get("bridge_stream_http_status")
             sample["submission_state"]=("acknowledged" if "acknowledged" in stamps else "submitted" if "submitted" in stamps
+                                        else "not_submitted" if trace.get("ui_rate_limit_no_send")
                                         else "uncertain" if "send_start" in stamps else "not_submitted")
             sample.update(request_id=trace["id"], cdp_calls=trace["cdp_calls"], status=status,
                           cdp_methods=dict(trace["methods"]),cdp_error_count=trace.get("cdp_error_count",0),
@@ -383,7 +384,7 @@ class Runtime:
             result_keys=("http_status","total_ms","submission_state","cdp_calls","body_shape_observed","json_bridge",
                          "bridge_validation","bridge_ignored_parameters","bridge_ignored_message_fields","bridge_attempts","bridge_finish_reason",
                          "bridge_tool_call_count","bridge_response_chars","bridge_live_content_chars","bridge_live_content_frames","stream_guard_attempts","bridge_delivery_state","bridge_sse_done_written","bridge_initial_reply_shape","bridge_repair_reply_shape","bridge_initial_failure_reason","bridge_failure_reason",
-                         "bridge_repair_attempted","bridge_repair_succeeded","error_code","error_param","error_type","timeout_stage")
+                         "bridge_repair_attempted","bridge_repair_succeeded","bridge_prefix_repair_attempted","bridge_prefix_repair_succeeded","error_code","error_param","error_type","timeout_stage")
             logger.info("API result id=%s status=%s details=%s",trace["id"],status,
                         json.dumps({k:sample[k] for k in result_keys if k in sample},ensure_ascii=True,separators=(",",":")))
 
@@ -441,7 +442,7 @@ class Runtime:
                          "send_dom_outside_js_ms","send_dom_before_js_ms","send_dom_after_js_ms",
                          "cdp_error_count","cdp_errors","timeout_stage","api_route","body_shape_observed",
                          "request_shape","error_code","error_param","error_type","json_bridge",
-                         "bridge_ignored_parameters","bridge_ignored_message_fields","bridge_invalid_first_response","bridge_repair_attempted","bridge_repair_succeeded",
+                         "bridge_ignored_parameters","bridge_ignored_message_fields","bridge_invalid_first_response","bridge_repair_attempted","bridge_repair_succeeded","bridge_prefix_repair_attempted","bridge_prefix_repair_succeeded",
                          "http_status","submission_state","bridge_validation","bridge_attempts","bridge_finish_reason",
                          "bridge_tool_call_count","bridge_response_chars","bridge_live_content_chars","bridge_live_content_frames","stream_guard_attempts","bridge_delivery_state","bridge_sse_done_written","bridge_initial_reply_shape","bridge_repair_reply_shape","bridge_initial_failure_reason","bridge_failure_reason")
         recent = [{k: sample[k] for k in recent_fields if k in sample}

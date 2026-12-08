@@ -23,7 +23,7 @@ class RecycleQuarantined(Exception):
 
 class DynamicPool:
     def __init__(self,browser,*,capacity=12,idle_seconds=300,memory_ratio=lambda:0,
-                 high=.80,low=.65,clock=time.monotonic,poll=.1,warm_spares=1,prepare_delay=0,evict_idle_on_demand=False,create_timeout=12,drop_timeout=5,fail_on_prepare=False,evict_idle_under_pressure=False,replenish_idle=False,eager_replenish=False,probe_interval=30,burst_reserve=0,protected_sessions=lambda:(),pinned_sessions=lambda:(),recycle_idle=False,recycle_parallel=2,recycle_timeout=25,affinity_grace=1.0,critical=.90,maintenance_allowed=lambda:True,adaptive=False,cpu_ratio=lambda:0.0,profile_resources=None,submission_busy=lambda:False,maintenance_stagger=.5,prepare_parallel=1):
+                 high=.80,low=.65,clock=time.monotonic,poll=.1,warm_spares=1,prepare_delay=0,evict_idle_on_demand=False,create_timeout=12,drop_timeout=5,fail_on_prepare=False,evict_idle_under_pressure=False,replenish_idle=False,eager_replenish=False,probe_interval=30,burst_reserve=0,protected_sessions=lambda:(),pinned_sessions=lambda:(),recycle_idle=False,recycle_parallel=2,recycle_timeout=25,affinity_grace=1.0,critical=.90,maintenance_allowed=lambda:True,adaptive=False,cpu_ratio=lambda:0.0,profile_resources=None,submission_busy=lambda:False,maintenance_stagger=.5,prepare_parallel=1,prefer_live=False):
         if capacity<2 or idle_seconds<=0 or not 0<low<high<1 or not 1<=warm_spares<=capacity or prepare_delay<0 or create_timeout<=0 or drop_timeout<=0: raise ValueError("limits")
         self.browser=browser; self.capacity=capacity; self.idle_seconds=idle_seconds
         self.memory_ratio=memory_ratio; self.high=high; self.low=low; self.clock=clock; self.poll=poll
@@ -47,6 +47,7 @@ class DynamicPool:
         self.cpu_ratio=cpu_ratio
         self.profile_resources=profile_resources
         self.submission_busy=submission_busy
+        self.prefer_live=prefer_live
         self.maintenance_stagger=max(0,maintenance_stagger)
         self.maintenance_limit=self.recycle_parallel
         self.critical_since=None
@@ -103,6 +104,12 @@ class DynamicPool:
 
     def _prepare_allowed(self):
         demand=sum(s not in self.owners.values() for s in self.waiters)
+        if self.prefer_live and self.leased:
+            # Renderer creation/hydration competes with the active response.
+            # Do not start speculative work; admit real independent demand
+            # even while another request streams. Never cancel preparation.
+            if demand<=len(self.spares)+len(self.preparing)+len(self.recycling):
+                return False
         return (self.eager_replenish or not self.prepare_delay or demand>len(self.spares) or
                 (not self.leased and time.monotonic()-self.last_activity>=self.prepare_delay))
     def _pressure(self):

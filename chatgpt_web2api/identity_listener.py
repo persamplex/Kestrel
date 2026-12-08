@@ -44,6 +44,13 @@ logger = logging.getLogger(__name__)
 # CDP Network.enable parameter for capturing POST bodies. Stress test 2
 # verified no truncation up to 2MB with this value.
 _MAX_POST_DATA_SIZE = 4 * 1024 * 1024
+# Keep a bounded original-response cache for read-only recovery if the
+# experimental live-stream CDP command cannot be opened.
+_NETWORK_BUFFERS={"maxPostDataSize":_MAX_POST_DATA_SIZE,
+                  "maxTotalBufferSize":32*1024*1024,
+                  "maxResourceBufferSize":16*1024*1024}
+STREAM_OPEN_TIMEOUT=15
+BODY_RECOVERY_TIMEOUT=10
 
 # The send endpoint. Note the /f/ prefix (fetch/stream).
 _SEND_ENDPOINT_SUFFIX = "/backend-api/f/conversation"
@@ -89,6 +96,8 @@ class CaptureScope:
         self.expected_text_hash = expected_text_hash
         self.expected_text = normalize_sent_text(expected_text) if expected_text is not None else None
         self.expected_raw_text = expected_text
+        self.literal_composer = False
+        self.input_integrity_unverified = False
         self.conversation_id = conversation_id
         self.target_id = target_id
         self.send_sequence_id = send_sequence_id
@@ -97,6 +106,7 @@ class CaptureScope:
         self.send_posts = 0
         self.observed_request_id: str | None = None
         self.observed_status: int | None = None
+        self.observed_retry_after: int | None = None
         self.reformatted_uuid: str | None = None
         self.capture_reason = "no_send_post"
         from .network_reply import NetworkReply
@@ -182,7 +192,7 @@ class IdentityListener:
         try:
             await d._cdp(
                 "Network.enable",
-                {"maxPostDataSize": _MAX_POST_DATA_SIZE},
+                _NETWORK_BUFFERS,
                 timeout=10,
             )
             self._ready = True
@@ -221,7 +231,7 @@ class IdentityListener:
         try:
             await self._driver._cdp(
                 "Network.enable",
-                {"maxPostDataSize": _MAX_POST_DATA_SIZE},
+                _NETWORK_BUFFERS,
                 timeout=10,
             )
             self._ready = True
@@ -326,6 +336,8 @@ class IdentityListener:
         a URL/method prefilter; if promising, schedules the heavy parse via
         ``create_task`` so the reader loop is never blocked.
         """
+        from .navigation_watch import observe
+        observe(self._driver,msg,"request")
         scope = self._active_scope
         if scope is None or scope._closed:
             return  # no capture armed
@@ -363,6 +375,8 @@ class IdentityListener:
             logger.exception("identity_listener: handler error in prefilter")
 
     def _on_response_received(self, msg: dict) -> None:
+        from .navigation_watch import observe
+        observe(self._driver,msg,"response")
         scope = self._active_scope
         if not scope or scope._closed or not scope.observed_request_id:
             return
@@ -382,6 +396,10 @@ class IdentityListener:
             status = (params.get("response") or {}).get("status")
             if isinstance(status, (int,float)):
                 scope.observed_status = status
+            if status==429:
+                from .navigation_watch import retry_seconds
+                scope.observed_retry_after=retry_seconds((params.get("response") or {}).get("headers"))
+                scope.send_trace.update(upstream_retry_after=scope.observed_retry_after)
             self._resolve_reformatted(scope)
             mime = (params.get("response") or {}).get("mimeType","")
             if (scope.send_posts == 1 and status == 200 and mime.startswith("text/event-stream")
@@ -394,26 +412,95 @@ class IdentityListener:
                 scope._resolve(CaptureResult(reason="upstream_http_status", request_id=scope.observed_request_id))
 
     async def _open_network_stream(self, scope, request_id):
+        import time
+        from .network_reply import MAX_BYTES
+        d=self._driver
+        n=scope.network
+        socket=d._ws
+        def same():
+            return (not scope._closed and scope is self._active_scope
+                    and d._ws is socket and d.is_connected and d._target_id==scope.target_id
+                    and scope.observed_request_id==request_id and scope.send_posts==1
+                    and scope.observed_status==200)
+        if not same():
+            n.fail("network_identity_unverified")
+            return
+        started=time.monotonic()
         try:
             scope.send_trace.mark("sse_open_start")
-            result = await self._driver._cdp("Network.streamResourceContent",{"requestId":request_id},timeout=5,_retry=False)
-            if scope._closed or scope is not self._active_scope:
+            result=await d._cdp("Network.streamResourceContent",{"requestId":request_id},
+                                timeout=STREAM_OPEN_TIMEOUT,_retry=False)
+            if not same():
+                if not scope._closed:n.fail("network_identity_unverified")
                 return
-            if "error" in result or "result" not in result:
-                scope.network.fail("stream_capture_unavailable")
+            if isinstance(result,dict) and isinstance(result.get("result"),dict) and "error" not in result:
+                n.started=True
+                scope.send_trace.mark("sse_open_end")
+                scope.send_trace.update(sse_capture_source="live")
+                buffered=result["result"].get("bufferedData")
+                scope.send_trace.update(sse_open_buffered_base64_chars=len(buffered) if isinstance(buffered,str) else 0,
+                                        sse_pending_frames=len(n.pending))
+                n.feed_b64(buffered)
+                for data in n.pending:n.feed_b64(data)
+                n.pending.clear()
+                n.pending_bytes=0
+                if n.loading_finished and not n.done:n.fail("stream_ended_without_done")
+                n.changed.set()
                 return
-            n=scope.network
-            n.started=True
-            scope.send_trace.mark('sse_open_end')
-            n.feed_b64(result["result"].get("bufferedData"))
-            for data in n.pending:
-                n.feed_b64(data)
-            n.pending.clear()
-            if n.loading_finished and not n.done:
-                n.fail("stream_ended_without_done")
-            n.changed.set()
+            reason="cdp_protocol_error"
+        except TimeoutError:
+            reason="cdp_open_timeout"
         except Exception:
-            scope.network.fail("stream_capture_failed")
+            reason="cdp_transport_error"
+        scope.send_trace.update(sse_open_failure=reason,
+            sse_open_failure_ms=round((time.monotonic()-started)*1000,3))
+        logger.warning("SSE_OPEN_FAILED request_id=%s network_request_id=%s reason=%s elapsed_ms=%.1f",
+                       scope.send_trace.request_id,request_id,reason,(time.monotonic()-started)*1000)
+        # A timed-out CDP command may still have enabled streaming. Do not
+        # concatenate its unanchored pending fragments or issue it again.
+        # Read the complete cached body once, only after loadingFinished.
+        # Never submit another prompt, navigate, or reconnect.
+        if not same() or n.failed:
+            if not scope._closed:n.fail("network_identity_unverified")
+            return
+        n.body_recovery=True
+        n.pending.clear()
+        n.pending_bytes=0
+        try:
+            async with asyncio.timeout(BODY_RECOVERY_TIMEOUT):
+                await n.loading_event.wait()
+                if not same() or n.failed or not n.loading_finished:return
+                result=await d._cdp("Network.getResponseBody",{"requestId":request_id},
+                                    timeout=BODY_RECOVERY_TIMEOUT,_retry=False)
+                if not same():
+                    if not scope._closed:n.fail("network_identity_unverified")
+                    return
+                body=result.get("result") if isinstance(result,dict) and "error" not in result else None
+                if not isinstance(body,dict) or not isinstance(body.get("body"),str) or type(body.get("base64Encoded")) is not bool:
+                    n.fail("stream_capture_unavailable")
+                    return
+                raw=body["body"]
+                max_encoded=((MAX_BYTES+2)//3)*4 if body["base64Encoded"] else MAX_BYTES
+                if len(raw)>max_encoded:
+                    n.fail("stream_size_limit")
+                    return
+                # Pristine parser: no partial body was ever delivered.
+                if n.bytes or n.started or n.failed:
+                    n.fail("network_identity_unverified")
+                    return
+                n.started=True
+                scope.send_trace.update(sse_capture_source="cached_body")
+                if body["base64Encoded"]:n.feed_b64(raw)
+                else:n.feed(raw.encode("utf-8"))
+                if not n.done and not n.failed:n.fail("stream_ended_without_done")
+                logger.info("SSE_BODY_RECOVERY request_id=%s network_request_id=%s done=%s bytes=%s",
+                            scope.send_trace.request_id,request_id,n.done,n.bytes)
+        except TimeoutError:
+            n.fail("stream_capture_timeout")
+        except Exception:
+            n.fail("stream_capture_failed")
+        finally:
+            n.changed.set()
 
     def _network_scope(self,msg):
         scope=self._active_scope
@@ -431,8 +518,11 @@ class IdentityListener:
         scope.send_trace.mark("first_cdp_data")
         n=scope.network
         if n.started:
+            if n.done or n.failed:return
+            n.note_data_frame(msg["params"].get("timestamp"))
             n.feed_b64(data)
-        elif n.opening:
+            return True
+        elif n.opening and not n.body_recovery:
             n.pending_bytes+=len(data)
             if n.pending_bytes>24*1024*1024:
                 n.fail("stream_size_limit")
@@ -443,11 +533,13 @@ class IdentityListener:
         scope=self._network_scope(msg)
         if scope is not None:
             scope.network.fail("network_loading_failed")
+            scope.network.loading_event.set()
 
     def _on_loading_finished(self,msg):
         scope=self._network_scope(msg)
         if scope is not None:
             scope.network.loading_finished = True
+            scope.network.loading_event.set()
             if scope.network.started and not scope.network.done:
                 scope.network.fail("stream_ended_without_done")
 
@@ -519,28 +611,49 @@ class IdentityListener:
             if not actual.strip():
                 scope.capture_reason = "missing_user_text"
                 return
-            matched = hash_sent_text(body_text) == scope.expected_text_hash
+            literal_match=None
+            if scope.literal_composer:
+                from .literal_composer import match_post,post_diagnostics
+                literal_match=match_post(scope.expected_raw_text,body_text,parts)
+                scope.send_trace.update(literal_post_match=literal_match or "mismatch",
+                                        **post_diagnostics(scope.expected_raw_text,body_text))
+            matched = bool(literal_match) if scope.literal_composer else hash_sent_text(body_text) == scope.expected_text_hash
             scope.send_trace.mark('hash_end')
             # InputGuard checks the original protocol without the editor's
             # Unicode/whitespace normalization. Do not repair or silently
             # reinterpret altered caller data.
-            from .input_guard import assess, mode, escape_diagnostics
+            from .input_guard import assess, mode, escape_diagnostics, serializer_diagnostics
             input_mode=mode()
-            integrity={"input_guard_status":"exact"} if body_text==scope.expected_raw_text else {}
+            integrity={"input_guard_status":"exact"} if literal_match or body_text==scope.expected_raw_text else {}
+            if scope.literal_composer and not literal_match:
+                # The actual POST was already attempted. Never accept a
+                # rewritten literal or replay it automatically.
+                integrity={"input_guard_status":"literal_mismatch"}
             if not integrity and input_mode!="off":
                 integrity=assess(scope.expected_raw_text,body_text)
                 if integrity.get("input_guard_status") in ("invalid_json","changed_json"):
                     integrity.update(escape_diagnostics(scope.expected_raw_text,body_text))
+                    integrity.update(serializer_diagnostics(scope.expected_raw_text,body_text))
             scope.send_trace.update(input_guard_mode=input_mode,**integrity)
             state=integrity.get("input_guard_status")
-            if input_mode=="strict" and state in ("invalid_json","changed_json","size_limit"):
+            # A corrupted initial catalog must never be treated as a verified
+            # catalog on later turns. A successful format repair cannot erase
+            # the earlier integrity failure.
+            if state in ("invalid_json","changed_json","size_limit","literal_mismatch"):
+                scope.input_integrity_unverified=True
+                from .kestrel import active_trace
+                trace=active_trace.get()
+                if trace is not None:
+                    trace["bridge_catalog_input_unverified"]=True
+            scope.send_trace.update(hash_match=matched, post_text_chars=len(body_text),
+                post_text_parts=sum(isinstance(p,str) for p in parts),post_text_bytes=len(body_text.encode("utf-8")),
+                post_body_bytes=len(post_data.encode("utf-8")))
+            if state=="literal_mismatch" or (input_mode=="strict" and state in ("invalid_json","changed_json","size_limit")):
                 scope.capture_reason="input_guard_"+state
                 scope._resolve(CaptureResult(reason=scope.capture_reason,request_id=request_id))
                 return
             # Keep the existing scoped HTTP-accepted fallback in audit mode.
             # A diagnostic classification never weakens network identity.
-            scope.send_trace.update(hash_match=matched, post_text_chars=len(body_text),
-                post_text_parts=sum(isinstance(p,str) for p in parts),post_text_bytes=len(body_text.encode("utf-8")))
             if not matched:
                 expected = scope.expected_text
                 if expected is None:

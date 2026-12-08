@@ -35,7 +35,7 @@ class RestDriverQueue:
         if retry_after is not None:
             headers["Retry-After"] = str(retry_after)
         from .api_errors import make_error
-        return make_error(status,code,message,headers=headers)
+        return make_error(status,code,message,headers=headers,**({"retry_after":retry_after} if retry_after is not None else {}))
 
     def cooldown_response(self):
         remaining = self.remaining_cooldown()

@@ -119,3 +119,39 @@ class BackgroundGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(OwnedDriverBrowser.owns_worker_target(browser, self.a))
         self.a.target_id = "login"
         self.assertFalse(OwnedDriverBrowser.owns_worker_target(browser, self.a))
+
+    async def test_cold_navigation_activates_owned_target_and_releases_lock(self):
+        self.a._js_strict=AsyncMock(return_value="https://chatgpt.com/")
+        self.a._is_url_at_conversation=MagicMock(return_value=False)
+        old=self.a._cdp.side_effect
+        async def command(method,params,**kwargs):
+            if method=="Page.bringToFront":
+                self.assertTrue(self.gate.navigation_lock.locked())
+                return {"result":{}}
+            return await old(method,params,**kwargs)
+        self.a._cdp.side_effect=command
+        async with self.gate.scope(self.a):
+            async with self.gate.navigation_scope(self.a,"fixture"):
+                self.assertTrue(self.gate.navigation_lock.locked())
+                self.assertEqual(self.a._cdp.await_args.args[0],"Page.bringToFront")
+            self.assertFalse(self.gate.navigation_lock.locked())
+        self.assertFalse(self.gate.active)
+
+    async def test_warm_navigation_never_switches_physical_foreground(self):
+        self.a._js_strict=AsyncMock(return_value="https://chatgpt.com/c/fixture")
+        self.a._is_url_at_conversation=MagicMock(return_value=True)
+        async with self.gate.scope(self.a):
+            async with self.gate.navigation_scope(self.a,"fixture"):
+                self.assertFalse(self.gate.navigation_lock.locked())
+        self.assertEqual([x.args[0] for x in self.a._cdp.await_args_list],
+                         ["Target.getTargetInfo","Emulation.setFocusEmulationEnabled"])
+
+    async def test_cold_navigation_target_changed_rejected(self):
+        self.a._js_strict=AsyncMock(return_value="https://chatgpt.com/")
+        self.a._is_url_at_conversation=MagicMock(return_value=False)
+        async with self.gate.scope(self.a):
+            self.a._ws=object()
+            with self.assertRaises(ForegroundUnavailable):
+                async with self.gate.navigation_scope(self.a,"fixture"):
+                    self.fail("unverified target")
+        self.assertFalse(self.gate.navigation_lock.locked())

@@ -204,6 +204,17 @@ class ForegroundGate:
             lease.release()
 
 
+    @asynccontextmanager
+    async def navigation_scope(self, driver, conversation_id):
+        # The physical foreground lock is already held by scope().
+        lease = driver._foreground_lease
+        if not isinstance(lease, ForegroundLease) or lease.gate is not self:
+            raise ForegroundUnavailable("Navigation requires the owned UI lease")
+        await lease.verify()
+        yield
+        await lease.verify()
+
+
 class BackgroundLease:
     """One owned page/CDP session. Never borrow or replay another target."""
     def __init__(self, gate, driver):
@@ -256,6 +267,9 @@ class BackgroundGate:
         self.background_focus_setups = 0
         self.warm_focus_preparations = 0
         self._focus_sessions = weakref.WeakKeyDictionary()
+        # Cold navigation can require actual foreground rendering even when
+        # input focus is emulated. Serialize only those physical activations.
+        self.navigation_lock = asyncio.Lock()
 
     @property
     def request_leases(self):
@@ -345,6 +359,42 @@ class BackgroundGate:
 
 
 
+    @asynccontextmanager
+    async def navigation_scope(self, driver, conversation_id):
+        from .kestrel import audit_event
+        from .dom_wait import wait_dom
+        lease = driver._foreground_lease
+        if not isinstance(lease, BackgroundLease) or lease.gate is not self:
+            raise ForegroundUnavailable("Navigation requires the owned UI lease")
+        lease.assert_identity()
+        self.guard.check()
+        url = await driver._js_strict("location.href",timeout=3)
+        lease.assert_identity()
+        if driver._is_url_at_conversation(url,conversation_id):
+            audit_event("navigation_guard_activation",mode="background_reuse",physical=False)
+            yield
+            await lease.verify()
+            return
+        async with self.navigation_lock:
+            lease.assert_identity()
+            self.guard.check()
+            info = await driver._cdp("Target.getTargetInfo",{},timeout=3,_retry=False)
+            target_info=info.get("result",{}).get("targetInfo",{})
+            if ("error" in info or target_info.get("targetId")!=lease.target
+                    or target_info.get("type")!="page"):
+                raise ForegroundUnavailable("Navigation target identity not verified")
+            lease.assert_identity()
+            reply=await driver._cdp("Page.bringToFront",{},timeout=3,_retry=False)
+            if "error" in reply or "result" not in reply:
+                raise ForegroundUnavailable("Navigation foreground activation failed")
+            if not await wait_dom(driver,"()=>"+ForegroundGate.FOCUSED,timeout=3):
+                raise ForegroundUnavailable("Navigation foreground readiness failed")
+            await lease.verify()
+            audit_event("navigation_guard_activation",mode="cold_navigation",physical=True)
+            yield
+            await lease.verify()
+
+
 class OwnedDriverBrowser:
     """Own only the newly created tabs; the adopted sign-in tab is never leased."""
     def __init__(self, outer, guard):
@@ -430,7 +480,31 @@ class OwnedDriverBrowser:
         def step(name):
             stamps[name]=time.monotonic()
         outcome="failed"
+        send_prompt=os.getenv("KESTREL_WARMUP_SEND_PROMPT","0")=="1"
         try:
+            if not send_prompt:
+                # Prepare only the ordinary owned fresh page. The actual
+                # request carries its own complete protocol instruction and
+                # selects its requested effort; no synthetic turn is needed.
+                worker._init_warm_conv=None
+                async with MutationLock(*resolve_mutation_lock(driver, True)):
+                    step("mutation_lock_acquired")
+                    async with self.foreground.scope(driver,preparation=True) as lease:
+                        step("foreground_acquired")
+                        # The early sign-in shell may expose a provisional
+                        # editor before the actual model picker/form hydrate.
+                        # Wait for the full blank/draft contract, not just
+                        # the initial account readiness probe.
+                        await self._warm_blank(driver,lease,allow_navigation=False,wait_seconds=15)
+                        step("blank_verified")
+                        if await driver._js_strict(self.warm_helpers_expression(),timeout=3) is not True:
+                            raise ModeUnavailable("Warm tab helpers unavailable")
+                        lease.assert_identity()
+                        step("helpers_verified")
+                outcome="ready"
+                logger.info("WARMUP_READY worker=%s mode=blank submitted=false elapsed_ms=%.3f",
+                            slot,(time.monotonic()-warm_started)*1000)
+                return
             prompt = Path(os.getenv("KESTREL_WARMUP_PROMPT_FILE", "/data/config/warmup_prompt.txt")).read_text().strip()
             if not prompt:
                 raise ValueError("Empty warmup prompt")
@@ -442,7 +516,7 @@ class OwnedDriverBrowser:
                     await lease.verify()
                     step("foreground_verified")
                     phase=time.monotonic()
-                    raw = await worker._bridge_collect(prompt, "gpt-6.2", 90)
+                    raw = await worker._bridge_collect(prompt, "gpt-6.2", 90, literal=False)
                     step("send_and_sse_done")
                     logger.info("WARMUP_PHASE worker=%s stage=send_and_sse elapsed_ms=%.3f",slot,(time.monotonic()-phase)*1000)
                 from .json_bridge import reply_object, reply_shape
@@ -473,7 +547,8 @@ class OwnedDriverBrowser:
                 logger.info("WARMUP_READY worker=%s conversation_id=%s elapsed_ms=%.3f",slot,cid,(time.monotonic()-warm_started)*1000)
         except Exception as exc:
             if isinstance(exc,AuthExpiredError): self.guard.block_auth(getattr(exc,"code","auth_required"))
-            if isinstance(exc,RateLimitError): self.guard.note_rate_limit(exc.retry_after)
+            if isinstance(exc,RateLimitError) and not getattr(exc,"local_cooldown",False):
+                self.guard.note_rate_limit(exc.retry_after)
             logger.warning("WARMUP_FAILED worker=%s type=%s reason=%s network_request_id=%s",slot,type(exc).__name__,getattr(exc,"reason","unavailable"),getattr(exc,"network_request_id",None))
             raise TransientPrepareFailure("Warmup not verified") from exc
         finally:
@@ -495,11 +570,24 @@ class OwnedDriverBrowser:
         return ("(()=>{const e="+editor+";return ("+RestOwnedPool.safe_preload_expression()+")"
                 "&&!!e&&!e.closest('[inert]')&&!e.querySelector('img,video,a,button,[contenteditable=false]');})()")
 
-    async def _warm_blank(self,driver,lease,*,allow_navigation):
+    async def _warm_blank(self,driver,lease,*,allow_navigation,wait_seconds=0):
         from .draft_recovery import inspect_fresh_or_draft,recover_plain_draft
         lease.assert_identity()
         state=await inspect_fresh_or_draft(driver,False)
         lease.assert_identity()
+        deadline=time.monotonic()+wait_seconds
+        while not (state and (state.get("blank") or state.get("draft"))) and time.monotonic()<deadline:
+            self.guard.check()
+            await asyncio.sleep(min(.25,max(0,deadline-time.monotonic())))
+            lease.assert_identity()
+            remaining=deadline-time.monotonic()
+            if remaining<=0:break
+            try:
+                async with asyncio.timeout(remaining):
+                    state=await inspect_fresh_or_draft(driver,False)
+            except TimeoutError:
+                break
+            lease.assert_identity()
         if not (state and (state.get("blank") or state.get("draft"))):
             if not allow_navigation:
                 raise ModeUnavailable("Warm composer is neither blank nor recoverable")
@@ -624,6 +712,10 @@ class OwnedDriverBrowser:
         self.warm_recycled+=1
         self.recycle_recovered+=1
 
+    @staticmethod
+    def warm_helpers_expression():
+        return "typeof window.sendMessage==='function'&&typeof window.setChatGPTModel==='function'&&typeof window.getChatGPTModel==='function'&&(typeof window.CGPT?.status!=='function'||window.CGPT.status()?.busy!==true)"
+
     async def check_spare(self, slot):
         driver, _ = self.tabs[slot]
         target=driver.target_id
@@ -632,9 +724,15 @@ class OwnedDriverBrowser:
         await self.guard.verify_browser(driver)
         worker=self.tabs[slot][1]
         cid=getattr(worker,"_init_warm_conv",None)
-        if not cid or not driver._is_url_at_conversation(await driver._js_strict("location.href",timeout=3),cid):
-            raise RuntimeError("Warm conversation route not verified")
-        if await driver._js_strict("typeof window.sendMessage==='function'&&typeof window.setChatGPTModel==='function'&&typeof window.getChatGPTModel==='function'&&(typeof window.CGPT?.status!=='function'||window.CGPT.status()?.busy!==true)",timeout=3) is not True:
+        if cid:
+            if not driver._is_url_at_conversation(await driver._js_strict("location.href",timeout=3),cid):
+                raise RuntimeError("Warm conversation route not verified")
+        else:
+            from .draft_recovery import inspect_fresh_or_draft
+            state=await inspect_fresh_or_draft(driver,False)
+            if not state or state.get("blank") is not True:
+                raise RuntimeError("Warm blank state not verified")
+        if await driver._js_strict(self.warm_helpers_expression(),timeout=3) is not True:
             raise RuntimeError("Send or model helper unavailable or busy on warm tab")
         if not self.owns_worker_target(driver) or driver.target_id!=target:
             raise RuntimeError("Idle target changed during readiness probe")
@@ -699,8 +797,13 @@ class RestOwnedPool:
             protected_sessions=self.protected_sessions,
             pinned_sessions=lambda: self.tool_chats.protected(),
             prepare_parallel=int(os.getenv("KESTREL_WARMUP_PARALLEL","2")),
+            prefer_live=os.getenv("KESTREL_LIVE_RENDERER_PRIORITY","1")=="1",
         )
-        self.pool_acquire_seconds = 20
+        from .kestrel import bounded_int
+        # A cold warmup can legitimately take over 20s. Share the existing
+        # queue deadline instead of failing just before a worker is ready.
+        self.pool_acquire_seconds = min(self.runtime.queue_seconds,
+            bounded_int("KESTREL_POOL_ACQUIRE_SECONDS",30,1,600))
         self.engine = Dispatcher(
             workers=self.sizing["workers"], min_workers=1,
             queue_limit=self.runtime.limit, queue_timeout=self.runtime.queue_seconds,
@@ -712,7 +815,14 @@ class RestOwnedPool:
         from .conversation_affinity import ConversationHistory, PendingToolChats
         tool_ttl=float(os.getenv("KESTREL_TOOL_PIN_TTL","21600"))
         self.tool_chats=PendingToolChats(lifetime=tool_ttl)
-        self.history = ConversationHistory(lifetime=max(3600,tool_ttl) if tool_ttl>0 else float("inf"))
+        from .local_affinity_state import state_path
+        history_file=state_path(self.outer._config,"conversation-affinity.json")
+        default_ttl=max(3600,tool_ttl) if tool_ttl>0 else float("inf")
+        # A durable route should survive restarts beyond the six-hour
+        # active-tool pin. Neither setting extends the lifetime of a tab.
+        if history_file is not None:
+            default_ttl=max(default_ttl,bounded_int("KESTREL_HISTORY_TTL_SECONDS",604800,3600,2592000))
+        self.history = ConversationHistory(lifetime=default_ttl,state_file=history_file)
         self.history_matches = 0
         self.affinity_bindings = 0
         self.affinity_reuses = 0
@@ -1053,7 +1163,9 @@ class RestOwnedPool:
                             # Leave any unsent draft or ongoing turn untouched.
                             self.prepare_errors += 1
                             return self.error(409, "unsafe_preload", "Current tab is not empty and idle; not navigated")
-                        await driver.navigate_conversation(cid)
+                        async with self.browser.foreground.scope(driver):
+                            async with self.browser.foreground.navigation_scope(driver,cid):
+                                await driver.navigate_conversation(cid)
                         await self.guard.verify_browser(driver)
                         if not driver._is_url_at_conversation(await driver._js_strict("location.href", timeout=3), cid):
                             raise RuntimeError("Prepared conversation route mismatch")
@@ -1092,7 +1204,7 @@ class RestOwnedPool:
             if (error := validate_chat(body)) is not None:
                 return error
             key = self.session_key(body)
-            scope = match = None
+            scope = match = completed_retry = None
             authorization = request.headers.get("Authorization")
             if json_bridge.enabled() and authorization:
                 from .model_modes import resolve_mode
@@ -1104,11 +1216,30 @@ class RestOwnedPool:
                            or self.outer._config.chatgpt.default_project_id)
                 if not temporary and not project:
                     scope = (authorization, "normal-chat")
-                    match = self.history.match(scope, body["messages"])
+                    failed_turn=self.history.failed_turn(scope,body["messages"])
+                    if failed_turn and (not key.startswith("conversation:") or (failed_turn[0] and key=="conversation:"+failed_turn[0])):
+                        delay=self.history.completed_turn_recovery_delay(failed_turn)
+                        if delay is None or delay>0 or json_bridge.uses_plain_text(body):
+                            from .api_errors import make_error
+                            return make_error(422,"duplicate_failed_request",
+                                "The identical completed turn is cooling down or its conversation is ambiguous; no new message was sent.",
+                                submitted=False,stage="conversation_history",original_error_code="invalid_model_json",
+                                original_request_id=failed_turn[2],original_message_submitted=True,response_completed=True,
+                                conversation_id=failed_turn[0],remaining_seconds=max(1,int(delay if delay is not None else min(300,failed_turn[1]-time.monotonic()))+1))
+                        completed_retry=failed_turn
+                    match = ((completed_retry[0],len(body["messages"])) if completed_retry
+                             else self.history.match(scope, body["messages"]))
                     if match and key.startswith("conversation:") and key != "conversation:" + match[0]:
                         match = None
                     if match:
                         key = "conversation:" + match[0]
+                    blocked=self.history.blocked(scope,body["messages"],match)
+                    if blocked and (not key.startswith("conversation:") or not blocked[0] or key=="conversation:"+blocked[0]):
+                        from .api_errors import make_error
+                        return make_error(409,"conversation_recovery_required",
+                            "A prior browser turn may have been submitted. No new message was sent; inspect the original conversation before continuing.",
+                            submitted=False,stage="conversation_history",original_request_id=blocked[2],
+                            conversation_id=blocked[0],original_message_submitted=None)
         except (ValueError, TypeError, RecursionError):
             from .kestrel import audit_event
             audit_event("validation",outcome="invalid_json_or_identifier")
@@ -1129,25 +1260,59 @@ class RestOwnedPool:
             try:
                 had_owner = key in self.pool.owners.values()
                 mark("pool_acquire_start")
-                async with self.pool.lease(session=key, timeout=self.pool_acquire_seconds) as (slot, worker):
+                async with self.pool.lease(session=key, timeout=min(remaining,self.pool_acquire_seconds)) as (slot, worker):
                     mark("pool_acquire_end")
                     from .kestrel import audit_event
                     audit_event("worker_assigned",worker_id=slot)
                     if (error := self.guard_response()) is not None:
                         return error
                     if match:
-                        if self.history.match(scope, body["messages"]) != match:
+                        if completed_retry:
+                            # Recheck under the conversation lease, before a
+                            # recovery-only send. Do not reuse a stale record.
+                            if (self.history.failed_turn(scope,body["messages"])!=completed_retry
+                                    or self.history.completed_turn_recovery_delay(completed_retry)!=0):
+                                return self.error(409,"conversation_history_advanced",
+                                                  "Completed failure changed while queued; message not submitted")
+                            request["kestrel_completed_turn_recovery"]=True
+                            audit_event("completed_turn_recovery_admitted",original_request_id=completed_retry[2])
+                        elif self.history.match(scope, body["messages"]) != match:
                             return self.error(409, "conversation_history_advanced",
                                               "Conversation advanced while queued; message not submitted")
                         request["kestrel_history_match"] = match
                         self.history_matches += 1
                         import os
-                        if os.getenv("KESTREL_CONTEXT_PRISM", "1") == "1":
+                        if not completed_retry and os.getenv("KESTREL_CONTEXT_PRISM", "1") == "1":
                             reference = self.history.catalog_reference(scope, body["messages"], match, body)
                             if reference:
                                 request["kestrel_tool_catalog_reference"] = reference
                     before = worker._successful_responses
+                    # Commit a fingerprint-only reservation before a possible
+                    # browser submission. A process restart cannot make an
+                    # in-flight request look like a verified old prefix.
+                    if scope is not None:
+                        blocked=self.history.blocked(scope,body["messages"],match)
+                        if blocked:
+                            from .api_errors import make_error
+                            return make_error(409,"conversation_recovery_required",
+                                "Previous browser turn is not verified; no message was sent.",
+                                submitted=False,stage="conversation_history",original_request_id=blocked[2],
+                                conversation_id=blocked[0])
+                        if not self.history.reserve(scope,body["messages"],match,
+                                key.removeprefix("conversation:") if key.startswith("conversation:") else None,
+                                (active_trace.get() or {}).get("id")):
+                            return self.error(503,"conversation_state_unavailable","Local conversation state could not be saved; no message was submitted")
                     response = await worker._handle_chat(request)
+                    if scope is not None and worker._successful_responses<=before:
+                        trace_state=active_trace.get() or {}
+                        marks=trace_state.get("marks",{})
+                        known_cid=trace_state.get("bridge_failed_conversation_id")
+                        uncertain_cid=trace_state.get("bridge_uncertain_conversation_id")
+                        uncertain=("submitted" in marks or ("send_attempt" in marks and not trace_state.get("ui_rate_limit_no_send")))
+                        # Clear a definite pre-send failure only; known
+                        # completed invalid turns are resolved after recording.
+                        self.history.resolve_reservation(scope,body["messages"],retain=uncertain or bool(known_cid),
+                            uncertain_cid=known_cid or uncertain_cid)
                     if worker._successful_responses > before and key.startswith("conversation:"):
                         self.history.forget(key.removeprefix("conversation:"))
                     if worker._successful_responses > before:
@@ -1156,6 +1321,46 @@ class RestOwnedPool:
                     if worker._last_error:
                         self.outer._last_error = worker._last_error
                     if worker._recovery.dirty or response.get("send_failed", False):
+                        trace=active_trace.get() or {}
+                        failed_cid=trace.get("bridge_failed_conversation_id")
+                        # Verified complete output with invalid JSON is a
+                        # protocol failure, not a lost browser connection.
+                        # Retain this exact route if it can be revalidated,
+                        # and save the submitted prefix without its bad reply.
+                        if (scope is not None and isinstance(failed_cid,str) and ID_RE.fullmatch(failed_cid)
+                            and not trace.get("bridge_catalog_input_unverified")
+                            and (not key.startswith("conversation:") or key=="conversation:"+failed_cid.lower())):
+                            try:
+                                driver=self.browser.tabs[slot][0]
+                                if (not self.browser.owns_worker_target(driver) or not driver.is_connected
+                                    or not driver._is_url_at_conversation(await driver._js_strict("location.href",timeout=3),failed_cid)):
+                                    raise RuntimeError("Failed turn route not verified")
+                                # Record even if the UI is still settling.
+                                if not self.history.remember_failed_turn(scope,body["messages"],failed_cid.lower(),trace.get("id")):
+                                    raise RuntimeError("Failed turn ledger not persisted")
+                                self.history.resolve_reservation(scope,body["messages"])
+                                audit_event("context_failed_turn_recorded",conversation_id=failed_cid)
+                                record=self.history.failed_turn(scope,body["messages"])
+                                if (self.history.completed_turn_recovery_delay(record) is not None
+                                        and not self.history.blocked(scope,body["messages"],match)
+                                        and record[0]==failed_cid.lower()):
+                                    from .completed_turn_recovery import mark_recovery_eligible
+                                    mark_recovery_eligible(response)
+                                # Reuse only an empty, idle, verified page.
+                                if await driver._js_strict(self.safe_preload_expression(),timeout=3) is not True:
+                                    raise RuntimeError("Failed turn UI not idle")
+                                if not await self.pool.rebind(slot,key,"conversation:"+failed_cid.lower()):
+                                    raise RuntimeError("Failed turn affinity conflict")
+                                worker._recovery.dirty=False
+                                audit_event("context_failed_turn_retained",conversation_id=failed_cid)
+                                return response
+                            except Exception:
+                                audit_event("context_failed_turn_retired",reason="ui_or_identity_unverified")
+                        # Keep the prior verified fingerprint, but the
+                        # durable reservation blocks its unsafe reuse.
+                        if (self.history.store.path is None and key.startswith("conversation:")
+                            and ("submitted" in trace.get("marks",{}) or "send_attempt" in trace.get("marks",{}))):
+                            self.history.forget(key.removeprefix("conversation:"))
                         raise RetireResponse(response)
                     if worker._successful_responses > before:
                         # Bind only the server-observed public conversation of a
@@ -1177,8 +1382,14 @@ class RestOwnedPool:
                                     self.tool_chats.update(cid.lower(),body["messages"],reply)
                                     if scope is not None:
                                         reference = request.get("kestrel_tool_catalog_reference") or {}
+                                        catalog_unverified=bool((active_trace.get() or {}).get("bridge_catalog_input_unverified"))
+                                        if catalog_unverified:
+                                            audit_event("tool_catalog_refresh_required",reason="input_integrity")
                                         self.history.remember(scope, body["messages"], reply, cid.lower(),
-                                            body=body, catalog_reuses=reference.get("reuse_count", 0))
+                                            body=None if catalog_unverified else body,
+                                            catalog_reuses=0 if (active_trace.get() or {}).get("bridge_catalog_supplied")
+                                            else reference.get("reuse_count", 0))
+                                        self.history.resolve_reservation(scope,body["messages"])
                                 if key != target_key:
                                     self.affinity_bindings += 1
                                 elif had_owner:
@@ -1192,6 +1403,8 @@ class RestOwnedPool:
             except RetireResponse as exc:
                 return exc.response
             except TimeoutError:
+                if (error := self.guard_response()) is not None:
+                    return error
                 self.pool.lifecycle_counts["acquire_timeout"]+=1
                 self.pool.last_acquire_timeout=time.monotonic()
                 from .kestrel import mark_label

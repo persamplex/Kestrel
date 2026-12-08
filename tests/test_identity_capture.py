@@ -83,3 +83,89 @@ class IdentityCapture(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result,uid if should_accept else None)
                 if not should_accept:self.assertTrue(scope.capture_reason.startswith("input_guard_"))
                 scope.close()
+
+    async def test_stream_open_timeout_reads_same_completed_body_once(self):
+        import base64
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from chatgpt_web2api.identity_listener import STREAM_OPEN_TIMEOUT
+        cid="00000000-0000-0000-0000-000000000001"
+        uid="00000000-0000-0000-0000-000000000002"
+        mid="00000000-0000-0000-0000-000000000003"
+        events=[{"type":"input_message","input_message":{"id":uid},"conversation_id":cid},
+                {"conversation_id":cid,"message":{"id":mid,"author":{"role":"assistant"},
+                   "channel":"final","recipient":"all","status":"finished_successfully","end_turn":True,
+                   "content":{"content_type":"text","parts":["fixture response"]}}}]
+        raw="".join("data: "+json.dumps(e)+"\n\n" for e in events)+"data: [DONE]\n\n"
+        for mode in ("timeout","protocol_error","plain"):
+            with self.subTest(mode=mode):
+                driver=SimpleNamespace(_ws=object(),is_connected=True,_target_id="tab")
+                listener=IdentityListener(driver)
+                scope=listener.arm_capture_scope(expected_text_hash=hash_sent_text("input"),
+                    expected_text="input",conversation_id=cid,target_id="tab")
+                scope.send_posts=1;scope.observed_request_id="wire";scope.observed_status=200
+                scope.network.opening=True
+                async def cdp(method,params,**kwargs):
+                    self.assertEqual(params,{"requestId":"wire"})
+                    self.assertFalse(kwargs["_retry"])
+                    if method=="Network.streamResourceContent":
+                        self.assertEqual(kwargs["timeout"],STREAM_OPEN_TIMEOUT)
+                        # Simulate fragments emitted by a timed-out open call.
+                        listener._on_data_received({"params":{"requestId":"wire","data":base64.b64encode(b"unanchored").decode()}})
+                        listener._on_loading_finished({"params":{"requestId":"wire"}})
+                        if mode=="timeout":raise TimeoutError()
+                        return {"error":{"code":-32000}}
+                    self.assertEqual(method,"Network.getResponseBody")
+                    self.assertTrue(scope.network.loading_finished)
+                    return {"result":{"body":raw if mode=="plain" else base64.b64encode(raw.encode()).decode(),
+                                      "base64Encoded":mode!="plain"}}
+                driver._cdp=AsyncMock(side_effect=cdp)
+                await listener._open_network_stream(scope,"wire")
+                self.assertEqual(scope.network.result(uid),(cid,"fixture response"))
+                self.assertEqual(scope.network.bytes,len(raw.encode()))
+                self.assertEqual([x.args[0] for x in driver._cdp.await_args_list],
+                                 ["Network.streamResourceContent","Network.getResponseBody"])
+                scope.close()
+
+    async def test_cached_body_never_accepted_after_identity_drift_or_missing_done(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        for case in ("drift","multiple","missing_done","loading_failed"):
+            with self.subTest(case=case):
+                driver=SimpleNamespace(_ws=object(),is_connected=True,_target_id="tab")
+                listener=IdentityListener(driver)
+                scope=listener.arm_capture_scope(expected_text_hash=hash_sent_text("input"),
+                    expected_text="input",conversation_id=None,target_id="tab")
+                scope.send_posts=1;scope.observed_request_id="wire";scope.observed_status=200
+                scope.network.opening=True
+                async def cdp(method,params,**kwargs):
+                    if method=="Network.streamResourceContent":
+                        if case=="drift":driver._ws=object()
+                        if case=="multiple":scope.send_posts=2
+                        if case=="loading_failed":
+                            listener._on_loading_failed({"params":{"requestId":"wire"}})
+                        else:listener._on_loading_finished({"params":{"requestId":"wire"}})
+                        raise TimeoutError()
+                    return {"result":{"body":"data: {}\n\n","base64Encoded":False}}
+                driver._cdp=AsyncMock(side_effect=cdp)
+                await listener._open_network_stream(scope,"wire")
+                self.assertIsNotNone(scope.network.failed)
+                self.assertFalse(scope.network.done)
+                self.assertEqual(driver._cdp.await_count,2 if case=="missing_done" else 1)
+                scope.close()
+
+    async def test_normal_capture_never_fetches_cached_body(self):
+        import base64
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        driver=SimpleNamespace(_ws=object(),is_connected=True,_target_id="tab")
+        listener=IdentityListener(driver)
+        scope=listener.arm_capture_scope(expected_text_hash=hash_sent_text("input"),
+            expected_text="input",conversation_id=None,target_id="tab")
+        scope.send_posts=1;scope.observed_request_id="wire";scope.observed_status=200
+        scope.network.opening=True
+        driver._cdp=AsyncMock(return_value={"result":{"bufferedData":base64.b64encode(b"data: [DONE]\n\n").decode()}})
+        await listener._open_network_stream(scope,"wire")
+        self.assertTrue(scope.network.done)
+        driver._cdp.assert_awaited_once()
+        scope.close()

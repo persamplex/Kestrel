@@ -111,7 +111,12 @@ class CDPTransport:
                         handler = handlers.get(method) if handlers else None
                         if handler is not None:
                             try:
-                                handler(msg)
+                                progressed=handler(msg)
+                                # A matching live SSE data event woke its
+                                # consumer. Let it project before recv drains
+                                # the next already queued websocket frame.
+                                if progressed is True and method=="Network.dataReceived":
+                                    await asyncio.sleep(0)
                             except Exception:
                                 logger.exception(
                                     "CDP event handler failed for %s", method

@@ -154,6 +154,52 @@ class LiveNetworkTests(unittest.IsolatedAsyncioTestCase):
             await anext(it)
         self.assertEqual(n.result(UID),(CID,"hello!"))
 
+    async def test_public_event_boundaries_preserved_in_coalesced_network_packet(self):
+        n=NetworkReply(CID)
+        n.started=True
+        n.preserve_live_boundaries=True
+        def packet(*events):
+            n.feed(("".join("data: "+json.dumps(x)+"\n\n" for x in events)).encode())
+        packet(self.message("private","excluded","analysis"),
+               self.message("answer","hel"),
+               {"p":"/message/content/parts/0","o":"append","v":"lo"},
+               {"p":"/message/content/parts/0","o":"append","v":" world"})
+        it=n.updates(UID,timeout=2,live=True,revisions=True)
+        self.assertEqual([(await anext(it)).text for _ in range(3)],["hel","lo"," world"])
+        self.assertFalse(n.done)
+        self.feed(n,self.message("answer","hello world!",done=True))
+        n.feed(b"data: [DONE]\n\n")
+        with self.assertRaises(StopAsyncIteration):await anext(it)
+        self.assertEqual(n.result(UID),(CID,"hello world!"))
+        self.assertEqual(n.public_event_updates,4)
+
+    async def test_public_boundary_queue_drops_superseded_offsets(self):
+        n=NetworkReply(CID)
+        n.started=True;n.preserve_live_boundaries=True
+        self.feed(n,self.message("answer","hello"))
+        it=n.updates(UID,timeout=2,live=True,revisions=True)
+        self.assertEqual((await anext(it)).text,"hello")
+        self.feed(n,self.message("answer","hello stale"))
+        self.feed(n,self.message("answer","hello","analysis"))
+        self.feed(n,self.message("new","hello revised"))
+        update=await anext(it)
+        self.assertEqual(update.text,"hello revised")
+        self.assertTrue(update.replace)
+        self.feed(n,self.message("new","hello revised!",done=True))
+        n.feed(b"data: [DONE]\n\n")
+        with self.assertRaises(StopAsyncIteration):await anext(it)
+        self.assertEqual(n.result(UID),(CID,"hello revised!"))
+
+    async def test_public_boundary_queue_never_drains_unverified_terminal(self):
+        n=NetworkReply(CID)
+        n.started=True;n.preserve_live_boundaries=True
+        self.feed(n,self.message("answer","hello"))
+        self.feed(n,{"type":"input_message","input_message":{"id":CID},"conversation_id":CID})
+        self.feed(n,self.message("answer","hello!",done=True))
+        n.feed(b"data: [DONE]\n\n")
+        self.assertEqual([x async for x in n.updates(UID,timeout=2,live=True,revisions=True)],[])
+        self.assertIsNone(n.result(UID))
+
     async def test_revision_mode_keeps_original_sse_until_done(self):
         n=NetworkReply(CID)
         n.started=True

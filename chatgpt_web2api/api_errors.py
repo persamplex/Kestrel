@@ -31,7 +31,7 @@ def classify(exc):
                              CDPJSError,SendReadinessError,GenerationStuckError,RateLimitError)
     from .model_modes import ModelPickerUnavailable,ForegroundUnavailable,ModeUnavailable
     from .network_reply import NetworkReplyError
-    from .json_bridge import BridgeError
+    from .json_bridge import BridgeError,PromptTooLarge
     from .breakers import CircuitOpenError
     from .cross_process_lock import LockAcquisitionError
     from .lock_resolver import OwnedTabRequiredError
@@ -46,10 +46,26 @@ def classify(exc):
     if isinstance(exc,AuthExpiredError):
         return 401,"auth_required","ChatGPT session is missing or expired; sign in manually in the browser.",{}
     if isinstance(exc,RateLimitError):
-        return 429,"rate_limit_exceeded","Upstream rate limit reached.",{"retry_after":exc.retry_after}
+        extra={"retry_after":exc.retry_after}
+        if exc.source:
+            extra.update(rate_limit_source=exc.source,retry_after_estimated=exc.retry_after_estimated)
+        if exc.not_submitted and submitted is not True:
+            extra["submitted"]=False
+        return 429,"rate_limit_exceeded","ChatGPT message or request limit reached.",extra
+    if isinstance(exc,PromptTooLarge):
+        return 413,"prompt_too_large","Complete prompt exceeds the configured browser input budget.",{
+            "stage":"pre_send", "budget_unit":exc.unit,
+            "prompt_"+exc.unit:exc.size,"budget_"+exc.unit:exc.budget}
     if isinstance(exc,NetworkReplyError):
         reason=exc.reason
         extra={"reason":reason,"network_request_id":exc.network_request_id,"conversation_id":exc.conversation_id}
+        # Only the parser's fixed diagnostic classifications/counters.
+        for key in ("sse_error_kind","sse_event_index","sse_patch_index","sse_patch_op",
+                    "sse_patch_path","sse_value_type","ignored_nonpublic_patches",
+                    "deferred_content_patches","recovered_content_snapshots"):
+            value=getattr(exc,"sse_details",{}).get(key)
+            if type(value) is int or (isinstance(value,str) and len(value)<=80):
+                extra[key]=value
         helper=getattr(exc,"helper_report",{})
         if helper.get("helper_code"): extra["helper_code"]=helper["helper_code"]
         if helper.get("helper_stage"): extra["helper_stage"]=helper["helper_stage"]
@@ -64,8 +80,15 @@ def classify(exc):
             return 504,"send_message_timeout","sendMessage did not return within its deadline; submission is uncertain.",extra
         if "javascript_exception" in reason or "send_helper_cdp_error" in reason or "send_helper_failed" in reason:
             return 502,"send_message_failed","sendMessage returned an error; submission could not be verified.",extra
+        if reason=="upstream_payload_too_large":
+            extra["upstream_http_status"]=413
+            return 413,"upstream_payload_too_large","Upstream rejected the browser request because its payload was too large.",extra
         if reason=="upstream_forbidden":
             return 403,"upstream_forbidden","Upstream refused the send with HTTP 403; Cloudflare verification was not confirmed.",extra
+        if reason=="message_identity_unverified:literal_composer_draft_unverified":
+            return 503,"literal_composer_unavailable","The literal JSON draft could not be verified.",extra
+        if reason=="message_identity_unverified:input_guard_literal_mismatch":
+            return 502,"literal_input_mismatch","The browser POST did not preserve the exact literal JSON.",extra
         if reason.startswith("message_identity_unverified"):
             return 502,"send_message_unverified","sendMessage submission could not be correlated with a unique network request.",extra
         if reason in ("stream_timeout","stream_not_started","stream_idle_timeout","hard_timeout"):
@@ -109,16 +132,25 @@ def classify(exc):
     if isinstance(exc,OwnedTabRequiredError):
         return 503,"owned_tab_required","Owned browser tab identity is unavailable or changed.",{}
     if isinstance(exc,BridgeError):
-        return 502,"invalid_model_json","Browser did not return valid protocol JSON.",{"reason":exc.reason}
+        extra={"reason":exc.reason}
+        cid=trace.get("bridge_failed_conversation_id")
+        if isinstance(cid,str):
+            extra.update(conversation_id=cid,response_completed=True)
+        return 502,"invalid_model_json","Browser did not return valid protocol JSON.",extra
     if isinstance(exc,RuntimeError) and str(exc).startswith("Response ended without verified completion"):
         return 502,"response_incomplete","Browser response ended without verified completion.",{}
     if isinstance(exc,RuntimeError) and stage in ("navigation","recovery"):
-        return 503,"page_not_ready","Browser page or requested conversation could not be verified.",{}
+        extra={}
+        checks=getattr(exc,"navigation_failed_checks",None)
+        if isinstance(checks,list):
+            extra.update(reason="conversation_history_not_ready" if "history_visible" in checks else "conversation_readiness_failed",
+                         failed_checks=checks,navigation_attempts=exc.navigation_attempts,conversation_id=exc.conversation_id)
+        return 503,"page_not_ready","Browser page or requested conversation could not be verified.",extra
     return 500,"browser_error","Browser request failed unexpectedly.",{"reason":type(exc).__name__}
 
 def error_response(exc):
     status,code,message,extra=classify(exc)
-    if state()[2] is not False:
+    if extra.get("submitted",state()[2]) is not False:
         message+=" Submission may already have occurred; do not automatically resend."
     else:
         message+=" No message was submitted."

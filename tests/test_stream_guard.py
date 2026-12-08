@@ -160,3 +160,89 @@ class StreamGuardTests(unittest.TestCase):
             p=ContentStream()
             self.assertEqual(p.feed(wrapped),"")
             with self.assertRaises(bridge.BridgeError):guard.parse_reply(wrapped,BODY)
+
+
+    def test_deterministic_json_boundary_repair_preserves_values(self):
+        args={"q":'Persian فارسی "quoted" \\\\ literal } ]'}
+        raw=json.dumps(envelope(args,content="visible فارسی"),ensure_ascii=False,separators=(",",":"))
+        self.assertTrue(raw.endswith("}}]}"))
+        for suffix in ("}}}}","}}}]","}}]]"):
+            damaged=raw[:-4]+suffix
+            with self.subTest(suffix=suffix):
+                msg,finish=guard.parse_reply(damaged,BODY,emitted="visible")
+                self.assertEqual(finish,"tool_calls")
+                self.assertEqual(msg["content"],"visible فارسی")
+                self.assertEqual(json.loads(msg["tool_calls"][0]["function"]["arguments"]),args)
+        m,finish=guard.parse_reply("<answer>"+raw[:-2]+"} \n}</answer>",BODY,emitted="visible")
+        self.assertEqual(m["content"],"visible فارسی")
+        self.assertEqual(finish,"tool_calls")
+
+    def test_boundary_repair_never_guesses_values_or_accepts_truncation(self):
+        raw=json.dumps(envelope({"q":"a"}),separators=(",",":"))
+        for damaged in (raw[:-1],raw[:-2]+"}",raw[:-4]+"]]]]","not JSON "+raw[:-2]+"}}",
+                        raw[:-2]+"}} prose",raw[:-2]+"}}{}",
+                        '{"content":"a","tool_calls":[}',
+                        '{"content":"a","tool_calls":[],"refusal":}',
+                        json.dumps(envelope('{"q":"a"]'))):
+            with self.subTest(damaged=damaged),self.assertRaises(bridge.BridgeError):
+                guard.parse_reply(damaged,BODY)
+        for reply,body,prefix in (
+            (envelope({"q":"a"},name="unknown"),BODY,""),
+            (envelope({"q":1}),BODY,""),
+            (envelope({"q":"a"}),{**BODY,"tool_choice":"none"},""),
+            (envelope({"q":"a"}),BODY,"different")):
+            damaged=json.dumps(reply,separators=(",",":"))[:-2]+"}}"
+            with self.assertRaises(bridge.BridgeError):
+                guard.parse_reply(damaged,body,emitted=prefix)
+        with patch.dict(os.environ,{"KESTREL_DETERMINISTIC_JSON_BOUNDARY_REPAIR":"0"}):
+            with self.assertRaises(bridge.BridgeError):
+                guard.parse_reply(raw[:-2]+"}}",BODY)
+
+    def test_boundary_repair_diagnostics_are_metadata_only(self):
+        raw=json.dumps(envelope({"q":"private fixture"}),separators=(",",":"))[:-2]+"}}"
+        with self.assertRaises(bridge.BridgeError) as cm:
+            bridge.parse_reply(raw,BODY)
+        d=bridge.parse_error_diagnostics(cm.exception)
+        self.assertEqual(d["json_error_boundary"],"closing_brace")
+        self.assertEqual(d["json_error_remaining_chars"],2)
+        self.assertTrue(d["json_error_closing_suffix"])
+        self.assertNotIn("private fixture",json.dumps(d))
+        obj,edits=guard.repair_mismatched_json_closing_boundary(raw,cm.exception.__cause__)
+        self.assertEqual(edits,{"mismatched_closing_delimiter":1})
+        self.assertEqual(obj,envelope({"q":"private fixture"}))
+
+
+    def test_exact_redundant_quote_brace_suffix(self):
+        args={"q":'quoted "value" فارسی }'}
+        obj=envelope(args,content="visible فارسی")
+        raw=json.dumps(obj,ensure_ascii=False,separators=(",",":"))+'"}'
+        for wrapped in (raw,"<answer>"+raw+"</answer>","<escape>"+raw+"</escape>"):
+            msg,finish=guard.parse_reply(wrapped,BODY,emitted="visible")
+            self.assertEqual(finish,"tool_calls")
+            self.assertEqual(msg["content"],obj["content"])
+            self.assertEqual(json.loads(msg["tool_calls"][0]["function"]["arguments"]),args)
+        with self.assertRaises(bridge.BridgeError) as cm:
+            bridge.parse_reply(raw,BODY)
+        candidate,edits=guard.repair_redundant_json_quote_brace_suffix(raw,cm.exception.__cause__)
+        self.assertEqual(candidate,obj)
+        self.assertEqual(edits,{"redundant_quote_brace_suffix":2})
+
+    def test_quote_brace_repair_does_not_discard_values_or_invalid_calls(self):
+        raw=json.dumps(envelope({"q":"fixture"}),separators=(",",":"))
+        for suffix in ('"','"}"','"}{}','"}x','" }','"} }','"text"}','"}"other"'):
+            with self.subTest(suffix=suffix),self.assertRaises(bridge.BridgeError):
+                guard.parse_reply(raw+suffix,BODY)
+        for obj,body,emitted in (
+            (envelope({"q":"a"},name="unknown"),BODY,""),
+            (envelope({"q":1}),BODY,""),
+            (envelope({"q":"a"}),{**BODY,"tool_choice":"none"},""),
+            (envelope({"q":"a"}),BODY,"different"),
+            (envelope('{"q":"fixture"}"}'),BODY,""),
+            ({"content":"visible"},BODY,""),
+            ({**envelope({"q":"a"}),"unknown":True},BODY,"")):
+            with self.subTest(obj=obj),self.assertRaises(bridge.BridgeError):
+                guard.parse_reply(json.dumps(obj)+'"}',body,emitted=emitted)
+        with patch.dict(os.environ,{"KESTREL_DETERMINISTIC_JSON_BOUNDARY_REPAIR":"0"}):
+            with self.assertRaises(bridge.BridgeError):guard.parse_reply(raw+'"}',BODY)
+        with self.assertRaises(bridge.BridgeError):
+            guard.parse_reply('{"content":"a","content":"b","tool_calls":[]}"}',BODY)
