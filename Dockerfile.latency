@@ -1,0 +1,2 @@
+FROM kestrel:github-c9d1989-parallel-helper-v4
+COPY chatgpt_web2api/cdp_driver.py chatgpt_web2api/identity_listener.py chatgpt_web2api/network_reply.py chatgpt_web2api/kestrel.py chatgpt_web2api/api_server.py /app/chatgpt_web2api/

@@ -381,7 +381,7 @@ class APIServer:
             projects = await self._driver.get_projects()
         except Exception as e:
             logger.error("Failed to get projects: %s", e)
-            projects = []
+            return self._error_response(e)
         return web.json_response({"object": "list", "data": projects})
 
     async def _dispatch_chat(self, request: web.Request) -> web.Response:
@@ -514,7 +514,8 @@ class APIServer:
                         normalized, _ = json_bridge.normalize_messages(messages[start - 1:start])
                         previous_tool_calls = normalized[0].get("tool_calls")
                 full_text = json_bridge.prompt(prompt_body, model, continuation=bool(history_match),
-                                               previous_tool_calls=previous_tool_calls)
+                                               previous_tool_calls=previous_tool_calls,
+                                               tool_catalog_reference=request.get("kestrel_tool_catalog_reference"))
                 if len(full_text.encode("utf-8"))>json_bridge.MAX_JSON:
                     raise ValueError("JSON request too large")
             except (ValueError,TypeError,UnicodeError,RecursionError):
@@ -611,6 +612,7 @@ class APIServer:
                             "type": "invalid_request_error", "code": "duplicate_failed_request","param":None,
                             "original_error_code":code,"original_request_id":prior.get("request_id"),"remaining_seconds":remaining}},
                             status=422, headers={"x-should-retry":"false"})
+                    submission_started=False
                     try:
                         async with AsyncExitStack() as ui_stack:
                             if self._foreground_gate and not conversation_id:
@@ -623,7 +625,14 @@ class APIServer:
                             mark("navigation_start")
                             nav_started = time.monotonic()
                             async with stage_deadline("navigation",35):
-                                if temporary:
+                                init_cid = getattr(self, "_init_warm_conv", None)
+                                self._init_warm_conv = None
+                                if init_cid and not temporary and not conversation_id and not project_id:
+                                    if not self._driver._is_url_at_conversation(await self._driver._js_strict("location.href"),init_cid):
+                                        raise RuntimeError("Warmup conversation route changed")
+                                    self._driver._current_conv_id=init_cid
+                                    audit_event("warmup_reused",conversation_id=init_cid)
+                                elif temporary:
                                     if not await self._warm_state.consume(self._driver,effort):
                                         await self._driver.navigate_new_chat(temporary=True)
                                     else:
@@ -647,8 +656,9 @@ class APIServer:
                             controls = UI(self._driver)
                             mark("validation_start")
                             mode_started = time.monotonic()
-                            async with stage_deadline("validation",12):
+                            async with stage_deadline("validation",20):
                                 await controls.set_effort(effort)
+                                mark("model_validation_end")
                                 if temporary:
                                     await controls.unpersonalized()
                             mark("validation_end")
@@ -658,6 +668,7 @@ class APIServer:
                                 if not self._driver._is_url_at_conversation(url, conversation_id):
                                     raise RuntimeError("Requested conversation not confirmed")
                             successful_before = self._last_successful_send_at
+                            submission_started=True
                             if bridge:
                                 response=await self._bridge_response(request,response_model,full_text,timeout,body)
                             elif stream:
@@ -671,24 +682,47 @@ class APIServer:
                                 return response
                     except (Exception, asyncio.CancelledError) as exc:
                         self._warm_state.invalidate()
-                        self._recovery.mark_failed(exc)
-                        self._remember_failed(fingerprint,exc)
+                        from .model_modes import ModeUnavailable
+                        if submission_started or not isinstance(exc,ModeUnavailable):
+                            self._recovery.mark_failed(exc)
+                            from .json_bridge import BridgeError
+                            if (active_trace.get() or {}).get("marks", {}).get("send_attempt") is not None or isinstance(exc,BridgeError):
+                                self._remember_failed(fingerprint,exc)
                         raise
                     self._recovery.mark_failed(RuntimeError("stream failed"))
-                    self._remember_failed(fingerprint)
+                    if (active_trace.get() or {}).get("marks", {}).get("send_attempt") is not None or (active_trace.get() or {}).get("bridge_stream_error",{}).get("error_code")=="invalid_model_json":
+                        self._remember_failed(fingerprint)
                     return response
 
         except Exception as e:
             if bridge:
-                logger.warning("JSON bridge request failed type=%s",type(e).__name__)
+                # Log source locations without including prompt text or exception payloads.
+                import traceback
+                frames=traceback.extract_tb(e.__traceback__)
+                logger.warning("JSON bridge request failed type=%s request_id=%s stack=%s",type(e).__name__,
+                               (active_trace.get() or {}).get("id"),
+                               " > ".join(f"{frame.filename.rsplit('/',1)[-1]}:{frame.lineno}:{frame.name}" for frame in frames))
                 self._last_error=type(e).__name__
             else:
                 logger.error("Chat error: %s", e, exc_info=True)
                 self._last_error = f"{type(e).__name__}: {e}"
+            from .model_modes import ModeUnavailable
+            from .stage_deadline import StageDeadline
+            trace=active_trace.get() or {}
+            marks=trace.get("marks",{})
+            if ("send_attempt" not in marks and
+                isinstance(e,(ModeUnavailable,StageDeadline,RuntimeError)) and
+                not isinstance(e,(AuthExpiredError,RateLimitError)) and
+                ("navigation_start" in marks or "validation_start" in marks)):
+                probe=getattr(self._driver,"_raise_page_blocker",None)
+                if probe:
+                    try:
+                        await probe()
+                    except AuthExpiredError as blocker:
+                        e=blocker
+                    except Exception:
+                        pass
             response = self._error_response(e)
-            if bridge and response.status==500:
-                response=web.json_response({"error":{"message":"Browser request failed; do not automatically resubmit",
-                    "type":"server_error","code":"browser_error"}},status=500)
             response.headers["x-should-retry"] = "false"
             return response
 
@@ -700,9 +734,8 @@ class APIServer:
             return
         code=trace.get("bridge_stream_error",{}).get("error_code")
         if not code:
-            code=("invalid_model_json" if isinstance(exc,BridgeError) else
-                  "send_readiness_error" if isinstance(exc,SendReadinessError) else
-                  "cancelled" if isinstance(exc,asyncio.CancelledError) else "browser_error")
+            from .api_errors import classify
+            code="cancelled" if isinstance(exc,asyncio.CancelledError) else classify(exc)[1] if exc else "browser_error"
         self._failed_requests[fingerprint]={"expires":time.monotonic()+300,"code":code,"request_id":trace.get("id")}
 
     async def _check_circuit_or_recover(self) -> None:
@@ -732,125 +765,12 @@ class APIServer:
     # ── Error mapping ─────────────────────────────────────────
 
     def _error_response(self, exc: Exception) -> web.Response:
-        """Map a driver exception to an OpenAI-shaped error response.
-
-        - RateLimitError → HTTP 429 with the canonical OpenAI
-          ``rate_limit_exceeded`` type/code and a ``Retry-After`` header, so any
-          OpenAI-aware agent framework (SDK, LangChain, LlamaIndex) automatically
-          backs off and retries with zero client integration.
-        - AuthExpiredError → HTTP 401 ``invalid_api_key`` — the ChatGPT session
-          expired; previously this surfaced as silent empty data or a generic
-          timeout.
-        - GenerationStuckError → HTTP 504 ``generation_stuck`` — the generation
-          stalled (no DOM progress within the stall window); the phase is in the
-          message for diagnosis.
-        - Everything else stays a 500 ``server_error`` (a real failure, not
-          retriable).
-        """
-        from .model_modes import ModeUnavailable, ModelPickerUnavailable, ForegroundUnavailable
-        from .json_bridge import BridgeError
-        from .cdp_driver import SendReadinessError
-        if isinstance(exc,SendReadinessError):
-            return web.json_response({"error":{"message":"Browser send readiness or acknowledgment could not be verified; no automatic replay",
-                "type":"server_error","code":"send_readiness_error","param":None}},status=503,headers={"x-should-retry":"false"})
-        if isinstance(exc,BridgeError):
-            return web.json_response({"error":{"message":"Browser did not return valid protocol JSON; no automatic replay",
-                "type":"server_error","code":"invalid_model_json","param":None,"reason":exc.reason}},status=502,headers={"x-should-retry":"false"})
-        if isinstance(exc, (ModelPickerUnavailable, ForegroundUnavailable)):
-            code = "model_picker_unavailable" if isinstance(exc, ModelPickerUnavailable) else "foreground_unavailable"
-            return web.json_response({"error":{"message":str(exc),"code":code,
-                "type":"server_error","message_submitted":False}},status=503)
-        if isinstance(exc, TimeoutError):
-            stage=exc.stage if isinstance(exc,StageDeadline) else "browser_command"
-            return web.json_response({"error":{"message":"Internal browser stage deadline exceeded","type":"server_error","param":None,"code":"stage_timeout","stage":stage}},status=504,headers={"x-should-retry":"false"})
-        if isinstance(exc, QueueDeadline):
-            return web.json_response({"error":{"message":str(exc),"code":"queue_timeout","type":"server_error"}},status=503)
-        if isinstance(exc, ModeUnavailable):
-            return web.json_response({"error":{"message":str(exc),"code":"model_or_privacy_unavailable","type":"server_error"}},status=503)
-        if isinstance(exc, RateLimitError):
-            if self._rate_guard is not None and not getattr(exc, "local_cooldown", False):
-                self._rate_guard.note_rate_limit(exc.retry_after)
-            retry_after = str(int(exc.retry_after))
-            return web.json_response(
-                {
-                    "error": {
-                        "message": str(exc),
-                        "type": "rate_limit_exceeded",
-                        "param": None,
-                        "code": "rate_limit_exceeded",
-                    }
-                },
-                status=429,
-                headers={"Retry-After": retry_after},
-            )
-        if isinstance(exc, AuthExpiredError):
-            if self._rate_guard is not None:
-                self._rate_guard.block_auth()
-            return web.json_response(
-                {
-                    "error": {
-                        "message": str(exc),
-                        "type": "invalid_api_key",
-                        "param": None,
-                        "code": "invalid_api_key",
-                    }
-                },
-                status=401,
-            )
-        if isinstance(exc, GenerationStuckError):
-            return web.json_response(
-                {
-                    "error": {
-                        "message": str(exc),
-                        "type": "server_error",
-                        "param": None,
-                        "code": "generation_stuck",
-                    }
-                },
-                status=504,
-            )
-        if isinstance(exc, LockAcquisitionError):
-            return web.json_response(
-                {
-                    "error": {
-                        "message": str(exc),
-                        "type": "server_error",
-                        "param": None,
-                        "code": "lock_timeout",
-                    }
-                },
-                status=503,
-            )
-        if isinstance(exc, CircuitOpenError):
-            return web.json_response(
-                {
-                    "error": {
-                        "message": (
-                            f"Circuit open for {exc.kind.value} — cooling down. Retry later."
-                        ),
-                        "type": "server_error",
-                        "param": None,
-                        "code": "circuit_open",
-                    }
-                },
-                status=503,
-            )
-        if isinstance(exc, OwnedTabRequiredError):
-            return web.json_response(
-                {
-                    "error": {
-                        "message": f"{exc}. Retry later.",
-                        "type": "server_error",
-                        "param": None,
-                        "code": "owned_tab_required",
-                    }
-                },
-                status=503,
-            )
-        return web.json_response(
-            {"error": {"message": str(exc), "type": "server_error"}},
-            status=500,
-        )
+        from .api_errors import error_response
+        if isinstance(exc, RateLimitError) and self._rate_guard is not None and not getattr(exc, "local_cooldown", False):
+            self._rate_guard.note_rate_limit(exc.retry_after)
+        if isinstance(exc, AuthExpiredError) and self._rate_guard is not None:
+            self._rate_guard.block_auth(getattr(exc, "code", "auth_required"))
+        return error_response(exc)
 
     # ── Response formatters ───────────────────────────────────
 
@@ -977,7 +897,8 @@ class APIServer:
         audit_event("browser_input", model=model, stream=bool(response is not None),
                     message_count=shape.get("message_count"), role_counts=shape.get("role_counts"),
                     tool_count=shape.get("tool_count", 0), input_chars=len(text),
-                    continuation=bool(request.get("kestrel_history_match")))
+                    continuation=bool(request.get("kestrel_history_match")),
+                    tool_catalog_reused=bool(request.get("kestrel_tool_catalog_reference")))
         try:
             raw=await self._bridge_collect(text,model,timeout,response)
             initial_reply = raw
@@ -1070,7 +991,7 @@ class APIServer:
             self._last_successful_send_at=time.time()
             self._successful_responses+=1
             return response
-        except (ConnectionResetError,BrokenPipeError,asyncio.CancelledError):
+        except asyncio.CancelledError:
             if response is not None:response["send_failed"]=True
             raise
         except Exception as exc:
@@ -1079,7 +1000,7 @@ class APIServer:
             if isinstance(exc,RateLimitError):
                 if self._rate_guard is not None and not getattr(exc,"local_cooldown",False):self._rate_guard.note_rate_limit(exc.retry_after)
                 response["rate_limit_retry_after"]=exc.retry_after
-            if isinstance(exc,AuthExpiredError) and self._rate_guard is not None:self._rate_guard.block_auth()
+            if isinstance(exc,AuthExpiredError) and self._rate_guard is not None:self._rate_guard.block_auth(getattr(exc, "code", "auth_required"))
             logger.warning("JSON bridge stream failed: %s",type(exc).__name__)
             error=self._error_response(exc)
             payload=json.loads(error.text)
@@ -1087,8 +1008,6 @@ class APIServer:
             if trace is not None:
                 from .api_audit import error_fields
                 trace["bridge_stream_error"]=error_fields(error)
-            if error.status>=500 and not isinstance(exc,BridgeError):
-                payload["error"]["message"]="Browser response could not be completed; do not automatically resubmit"
             response["bridge_pending_sse"] = (
                 responses_adapter.stream_error(payload["error"]) if responses_api else
                 ("data: " + json.dumps(payload, ensure_ascii=True) + "\n\n").encode())
@@ -1182,8 +1101,8 @@ class APIServer:
                     timeout=10,
                 )
             except Exception:
-                # CDP/JS error during scan — assume no rate limit (proceed).
-                return
+                # Fail closed before committing an SSE response.
+                raise
             try:
                 body = json.loads(scan).get("text", "") if scan else ""
             except (json.JSONDecodeError, TypeError):
@@ -1274,7 +1193,7 @@ class APIServer:
                     )
             if not terminal:
                 raise RuntimeError("Response ended without verified completion")
-        except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+        except asyncio.CancelledError:
             resp["send_failed"]=True
             raise
         except Exception as e:
@@ -1284,18 +1203,24 @@ class APIServer:
                     self._rate_guard.note_rate_limit(e.retry_after)
                 resp["rate_limit_retry_after"]=e.retry_after
             if isinstance(e,AuthExpiredError) and self._rate_guard is not None:
-                self._rate_guard.block_auth()
+                self._rate_guard.block_auth(getattr(e, "code", "auth_required"))
             # Status was already committed; surface an SSE error object instead
             # of pretending it is assistant content or emitting a success marker.
             logger.warning("Stream failed: %s",type(e).__name__)
             error=self._error_response(e)
             payload=json.loads(error.text)
-            if error.status>=500:
-                payload["error"]["message"]="Browser response could not be completed; do not automatically resubmit"
+            trace=active_trace.get()
+            if trace is not None:
+                from .api_audit import error_fields
+                trace["bridge_stream_error"]=error_fields(error)
             await self._send_sse(resp,payload)
         if not resp.get("send_failed",False):
             await resp.write(b"data: [DONE]\n\n")
         await resp.write_eof()
+        trace=active_trace.get()
+        if trace is not None and not resp.get("send_failed",False):
+            trace["client_delivery_wall_ns"]=time.time_ns()
+            trace["client_delivery_monotonic"]=time.monotonic()
         return resp
 
     @staticmethod

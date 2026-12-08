@@ -9,6 +9,20 @@ import time
 from .json_bridge import normalize_messages
 
 
+class ContextPrism:
+    """Exact, scoped fingerprints for optional repeated catalog compaction."""
+    MAX_REUSES = 2
+
+    @staticmethod
+    def catalog(body):
+        tools = body.get("tools") or []
+        if not tools or body.get("tool_choice") == "none":
+            return None
+        payload = json.dumps([body.get("model"), tools], sort_keys=True,
+                             ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(payload.encode()).hexdigest()
+
+
 class ConversationHistory:
     def __init__(self, *, capacity=1024, lifetime=3600, clock=time.monotonic):
         self.capacity = capacity
@@ -16,6 +30,7 @@ class ConversationHistory:
         self.clock = clock
         self.secret = secrets.token_bytes(32)
         self.entries = OrderedDict()
+        self.catalogs = {}
 
     def key(self, scope, messages):
         normalized, _ = normalize_messages(messages)
@@ -45,17 +60,68 @@ class ConversationHistory:
         cid, expires = self.entries.get(key, (None, 0))
         return (cid, end) if cid and expires > self.clock() else None
 
+    def catalog_reference(self, scope, messages, match, body):
+        if not match or self.match(scope, messages) != match:
+            return None
+        key = self.key(scope, messages[:match[1]])
+        saved = self.catalogs.get(key)
+        digest = ContextPrism.catalog(body)
+        if not digest or not saved or saved[0] != digest or saved[1] >= ContextPrism.MAX_REUSES:
+            return None
+        return {"sha256": digest, "names": [t["function"]["name"] for t in body["tools"]],
+                "reuse_count": saved[1] + 1}
+
     def forget(self, cid):
         for key in [key for key, (saved, _) in self.entries.items() if saved == cid]:
             del self.entries[key]
+            self.catalogs.pop(key, None)
 
-    def remember(self, scope, messages, reply, cid):
+    def remember(self, scope, messages, reply, cid, *, body=None, catalog_reuses=0):
         key = self.key(scope, [*messages, reply])
         previous, expires = self.entries.get(key, (cid, 0))
         now = self.clock()
         # Identical histories in different browser conversations are ambiguous.
         self.entries[key] = (cid if expires <= now or previous == cid else None,
                              now + self.lifetime)
+        self.catalogs.pop(key, None)
+        if self.entries[key][0] and body is not None:
+            digest = ContextPrism.catalog(body)
+            if digest:
+                self.catalogs[key] = (digest, catalog_reuses)
         self.entries.move_to_end(key)
         while len(self.entries) > self.capacity:
-            self.entries.popitem(last=False)
+            old_key, _ = self.entries.popitem(last=False)
+            self.catalogs.pop(old_key, None)
+
+
+class PendingToolChats:
+    """Keep the original browser conversation reserved while tool outputs are outstanding."""
+    def __init__(self, *, lifetime=21600, clock=time.monotonic):
+        self.lifetime=lifetime
+        self.clock=clock
+        self.pending={}
+
+    def protected(self):
+        now=self.clock()
+        for cid, (_, expires) in list(self.pending.items()):
+            if expires<=now:
+                del self.pending[cid]
+        return {"conversation:"+cid for cid in self.pending}
+
+    def update(self, cid, messages, reply):
+        self.protected()
+        waiting=set(self.pending.get(cid,(set(),0))[0])
+        # Only the newest input suffix can resolve an outstanding call.
+        # Historical tool results in a replay cannot release a newer pin.
+        for message in reversed(messages):
+            if message.get("role")=="assistant":
+                break
+            if message.get("role")=="tool":
+                waiting.discard(message.get("tool_call_id"))
+        for call in reply.get("tool_calls") or []:
+            if isinstance(call.get("id"),str):
+                waiting.add(call["id"])
+        if waiting:
+            self.pending[cid]=(waiting,self.clock()+self.lifetime if self.lifetime>0 else float("inf"))
+        else:
+            self.pending.pop(cid,None)

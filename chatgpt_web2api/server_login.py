@@ -46,12 +46,16 @@ async def cdp_command(ws_url, method, params=None):
 
 
 async def session_target(http, port, *, require_composer=False):
-    expression = SESSION_CHECK
-    if require_composer:
-        editor = ", ".join(selectors()["composer"].values())
-        expression = SESSION_CHECK.replace(
-            '    const response', f'    if (!{visible_editor(json.dumps(editor))}) return false;\n    const response',
-        )
+    expression = """(() => {
+        if (location.origin !== "https://chatgpt.com" || document.readyState !== "complete") return false;
+        const visible = e => !!(e.getClientRects().length && getComputedStyle(e).visibility !== "hidden");
+        const login = [...document.querySelectorAll('button, a, [role="button"], [data-testid*="login"], [data-testid*="log-in"]')].some(e =>
+            visible(e) && (/^(log in|login|sign in|ورود)$/i.test((e.innerText || e.getAttribute("aria-label") || "").trim()) ||
+            /login|log-in|sign-in/i.test(e.getAttribute("data-testid") || "") ||
+            /\/auth\/login|\/login(?:[/?#]|$)/i.test(e.getAttribute("href") || "")));
+        const shell = document.querySelector('main, [role="main"]');
+        return !!shell && shell.getClientRects().length > 0 && !login;
+    })()"""
     async with http.get(f"http://127.0.0.1:{port}/json/list") as response:
         pages = await response.json(content_type=None)
     for page in pages:
@@ -165,6 +169,17 @@ def vnc_password(path, *, persistent):
     return password[:-1].decode("ascii")
 
 
+async def forward_chromium_stderr(stream):
+    while True:
+        line = await stream.readline()
+        if not line:
+            return
+        if b"gpu/command_buffer/service/context_group.cc:" in line and (b"WebGL2 blocklisted" in line or b"WebGL1 blocklisted" in line):
+            continue
+        sys.stderr.buffer.write(line)
+        sys.stderr.buffer.flush()
+
+
 async def run_login(*, keep_browser=False, persistent_password=False):
     profile = Path(os.environ["W2A_USER_DATA_DIR"])
     runtime_dir = Path(os.environ["RUNTIME_DIRECTORY"])
@@ -179,6 +194,7 @@ async def run_login(*, keep_browser=False, persistent_password=False):
     web_host = os.getenv("W2A_LOGIN_WEB_HOST", "127.0.0.1")
     connection_url = novnc_url(os.getenv("W2A_NOVNC_ORIGIN"))
     processes = []
+    chrome_stderr_task = None
     port = config.chrome.cdp_port if keep_browser else 0
     home = "https://chatgpt.com/?model=auto" if keep_browser else "https://chatgpt.com/"
     browser_path = None
@@ -191,9 +207,11 @@ async def run_login(*, keep_browser=False, persistent_password=False):
         chrome = await asyncio.create_subprocess_exec(
             config.chrome.chrome_path, f"--remote-debugging-port={port}",
             f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
-            "--start-maximized", *config.chrome.extra_args, home,
+            "--start-maximized", "--disable-3d-apis", "--disable-webgl", "--disable-webgl2", *config.chrome.extra_args, home,
+            stderr=asyncio.subprocess.PIPE,
         )
         processes.append(chrome)
+        chrome_stderr_task = asyncio.create_task(forward_chromium_stderr(chrome.stderr))
         if not xvnc:
             processes.append(await asyncio.create_subprocess_exec(
                 "x11vnc", "-localhost", "-rfbport", str(VNC_PORT), "-passwdfile",
@@ -225,20 +243,74 @@ async def run_login(*, keep_browser=False, persistent_password=False):
 
         if keep_browser:
             print("ChatGPT ready. Attaching the API to the open browser tab.", flush=True)
-            processes.append(await asyncio.create_subprocess_exec(
-                sys.executable, "-m", "chatgpt_web2api", "start", "--host", "0.0.0.0",
-                "--port", "8080", "--cdp-port", str(port),
-                env={**os.environ, "W2A_EXISTING_TARGET": target["id"], "W2A_TAB_MODE": "adopt",
-                     "W2A_HEADLESS": "0", "W2A_REQUIRE_API_KEY": "1"},
-            ))
-            waiters = [asyncio.create_task(process.wait()) for process in processes]
-            try:
-                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-                raise RuntimeError("A Web2API process exited")
-            finally:
-                for waiter in waiters:
-                    waiter.cancel()
-                await asyncio.gather(*waiters, return_exceptions=True)
+            desktop = tuple(processes)
+            pause_file = runtime_dir / "engine-paused"
+            state_file = runtime_dir / "engine-state"
+
+            def state(value):
+                pending = state_file.with_suffix(".tmp")
+                pending.write_text(value + "\n")
+                pending.replace(state_file)
+
+            def desktop_alive():
+                if any(p.returncode is not None for p in desktop):
+                    raise RuntimeError("A desktop process exited")
+
+            while True:
+                desktop_alive()
+                if pause_file.exists():
+                    state("paused")
+                    print("ENGINE_PAUSED: Chromium and VNC remain running", flush=True)
+                    while pause_file.exists():
+                        desktop_alive()
+                        await asyncio.sleep(.25)
+                    state("starting")
+                    # Reuse the original tab when still present; otherwise wait
+                    # for a user-opened, signed-in ChatGPT tab without navigation.
+                    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as http:
+                        while not pause_file.exists():
+                            desktop_alive()
+                            try:
+                                async with http.get(f"http://127.0.0.1:{port}/json/list") as resp:
+                                    pages=await resp.json()
+                                if any(p.get("id")==target["id"] and urlsplit(p.get("url","")).netloc=="chatgpt.com" for p in pages):
+                                    break
+                                candidate=await session_target(http,port,require_composer=True)
+                                if candidate:
+                                    target=candidate
+                                    break
+                            except (OSError,ValueError,TimeoutError,aiohttp.ClientError,WebSocketException):
+                                pass
+                            await asyncio.sleep(.5)
+                    if pause_file.exists():
+                        continue
+                state("starting")
+                api = await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "chatgpt_web2api", "start", "--host", "127.0.0.1",
+                    "--port", "8081", "--cdp-port", str(port),
+                    env={**os.environ, "W2A_EXISTING_TARGET": target["id"], "W2A_TAB_MODE": "adopt",
+                         "W2A_HEADLESS": "0", "W2A_REQUIRE_API_KEY": "1"},
+                )
+                processes.append(api)
+                state("running")
+                pausing=False
+                while api.returncode is None:
+                    desktop_alive()
+                    if pause_file.exists() and not pausing:
+                        state("pausing")
+                        pausing=True
+                        print("ENGINE_PAUSING: stopping API and draining workers",flush=True)
+                        try:
+                            api.terminate()
+                        except ProcessLookupError:
+                            pass
+                    await asyncio.sleep(.25)
+                processes.remove(api)
+                if pausing:
+                    print(f"ENGINE_STOPPED exit={api.returncode}",flush=True)
+                else:
+                    print(f"API exited ({api.returncode}); restarting API only",flush=True)
+                    await asyncio.sleep(5)
 
         # The standalone systemd login unit hands off a persisted profile.
         try:
@@ -251,6 +323,9 @@ async def run_login(*, keep_browser=False, persistent_password=False):
     finally:
         for process in reversed(processes):
             await stop_process(process)
+        if chrome_stderr_task is not None:
+            chrome_stderr_task.cancel()
+            await asyncio.gather(chrome_stderr_task, return_exceptions=True)
         if not persistent:
             password_file.unlink(missing_ok=True)
         for name in ("Xauthority", "vnc-auth"):
@@ -258,7 +333,22 @@ async def run_login(*, keep_browser=False, persistent_password=False):
 
 
 async def main(*, keep_browser=False):
-    login = asyncio.create_task(run_login(keep_browser=keep_browser))
+    async def persistent():
+        from .api_gateway import Gateway
+        gateway=Gateway(Config.load())
+        await gateway.start()
+        try:
+            while True:
+                try:
+                    await run_login(keep_browser=True)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    print(f"DESKTOP_RESTART: {type(exc).__name__}; API gateway remains live",flush=True)
+                await asyncio.sleep(5)
+        finally:
+            await gateway.close()
+    login = asyncio.create_task(persistent() if keep_browser else run_login())
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, login.cancel)
     try:
         await login

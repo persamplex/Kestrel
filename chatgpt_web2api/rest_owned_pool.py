@@ -16,7 +16,7 @@ from aiohttp import web
 
 from .async_dispatch import Busy, Dispatcher, QueueTimeout, resources
 from .breakers import BreakerKind
-from .cdp_driver import AuthExpiredError, CDPDriver, CDPJSError, RateLimitError, is_rate_limited_text
+from .cdp_driver import CloudflareChallengeError, AuthExpiredError, CDPDriver, CDPJSError, RateLimitError, is_rate_limited_text
 from .dynamic_pool import DynamicPool, CleanCreateFailure, TransientPrepareFailure, RecycleDeferred, RecycleQuarantined
 from .kestrel import active_trace, mark
 from .model_modes import ID_RE, ModeUnavailable, ForegroundUnavailable
@@ -32,6 +32,7 @@ class AccountGuard:
         self.breakers = breakers
         self.cooldown_until = 0.0
         self.auth_blocked = False
+        self.auth_reason = "auth_required"
 
     def remaining(self):
         return max(0, math.ceil(self.cooldown_until - time.monotonic()))
@@ -39,13 +40,17 @@ class AccountGuard:
     def note_rate_limit(self, seconds):
         self.cooldown_until = max(self.cooldown_until, time.monotonic() + max(1, int(seconds)))
 
-    def block_auth(self):
+    def block_auth(self, reason="auth_required"):
         self.auth_blocked = True
+        if reason == "cloudflare_challenge" or self.auth_reason != "cloudflare_challenge":
+            self.auth_reason = reason
         self.breakers.trip(BreakerKind.AUTH_EXPIRED, "Browser authentication or verification required")
 
     def check(self):
         if self.auth_blocked or self.breakers.is_open(BreakerKind.AUTH_EXPIRED):
-            raise AuthExpiredError("Current browser requires manual authentication or verification")
+            if self.auth_reason == "cloudflare_challenge":
+                raise CloudflareChallengeError()
+            raise AuthExpiredError("Current browser requires manual authentication")
         if (remaining := self.remaining()) > 0:
             exc = RateLimitError(retry_after=remaining)
             exc.local_cooldown = True
@@ -54,16 +59,14 @@ class AccountGuard:
     @staticmethod
     def readiness_expression():
         composer = selectors()["composer"]
-        editor = visible_editor(json.dumps(composer["editor"] + ", " + composer["fallback"]))
+        editor = visible_editor(json.dumps('div.ProseMirror[contenteditable="true"][role="textbox"][data-composer-markdown], ' + composer["editor"] + ", " + composer["fallback"]))
         return (
-            "(()=>{const e=" + editor + ";"
-            "const p=[...document.querySelectorAll('button[aria-label=\"Select ChatGPT model\"]')]"
-            ".find(x=>x.getClientRects().length&&getComputedStyle(x).visibility==='visible');"
+            "(()=>{const e=(" + editor + ")||[...document.querySelectorAll('input[placeholder=\"Ask ChatGPT\"],textarea[placeholder=\"Ask ChatGPT\"]')].find(x=>{const r=x.getBoundingClientRect();return r.width>0&&r.height>0&&getComputedStyle(x).visibility==='visible'&&!x.matches(':disabled,[readonly],[aria-disabled=true]')&&typeof window.sendMessage==='function'});"
             "return {origin:location.origin==='https://chatgpt.com',"
-            "signed_in:!!p&&!p.matches(':disabled,[aria-disabled=true]'),"
-            "composer:!!e&&(e.isContentEditable||e.tagName==='TEXTAREA')"
+            "signed_in:!!e,"
+            "composer:!!e&&(e.isContentEditable||e.tagName==='TEXTAREA'||(e.tagName==='INPUT'&&e.placeholder==='Ask ChatGPT'&&typeof window.sendMessage==='function'))"
             "&&!e.matches(':disabled,[aria-disabled=true],[readonly]'),"
-            "challenge:!!document.querySelector('#challenge-form,#cf-challenge-running,iframe[src*=\"challenges.cloudflare.com\"]'),"
+            "challenge:!!document.querySelector('#challenge-form,#cf-challenge-running,[id^=cf-chl-],iframe[src*=\"challenges.cloudflare.com\"]')||/just a moment|attention required|checking your browser/i.test(document.title),"
             "login:[...document.querySelectorAll('a[href*=\"/auth/login\"],button[data-testid=login-button]')].some(x=>x.getClientRects().length&&getComputedStyle(x).visibility==='visible'),"
             "notice:[...document.querySelectorAll('[role=alert],[role=dialog]')].filter(e=>e.getClientRects().length).map(e=>e.innerText).join(' ').slice(0,2000)}})()"
         )
@@ -77,9 +80,12 @@ class AccountGuard:
         flags = await driver._js_strict(expression, timeout=4 if not require_focus else 3)
         if not isinstance(flags, dict):
             return False
-        if flags.get("challenge") is True or flags.get("login") is True:
+        if flags.get("challenge") is True:
+            self.block_auth("cloudflare_challenge")
+            raise CloudflareChallengeError()
+        if flags.get("login") is True:
             self.block_auth()
-            raise AuthExpiredError("Current browser requires manual authentication or verification")
+            raise AuthExpiredError("Current browser requires manual authentication")
         notice = flags.get("notice", "")
         if isinstance(notice, str) and is_rate_limited_text(notice):
             exc = RateLimitError.from_text(notice)
@@ -91,7 +97,7 @@ class AccountGuard:
             raise ForegroundUnavailable("Owned tab lost foreground focus before Send")
         return ready
 
-    async def prepare_browser(self, driver, timeout=50, poll=.35):
+    async def prepare_browser(self, driver, timeout=50, poll=.15):
         # Do not navigate while the ordinary home shell is hydrating.
         started = time.monotonic()
         deadline = started + timeout
@@ -99,16 +105,16 @@ class AccountGuard:
             try:
                 async with asyncio.timeout(remaining):
                     if await self.observe_browser(driver):
-                        logger.info("Owned UI ready after %.3fs", time.monotonic() - started)
+                        logger.info("Owned UI ready after %.3fs target=%s", time.monotonic() - started,driver.target_id)
                         return
             except (CDPJSError, TimeoutError):
                 pass
             await asyncio.sleep(min(poll, max(0, deadline - time.monotonic())))
-        raise ModeUnavailable("Model picker and editable composer did not become ready")
+        raise ModeUnavailable("Visible editable composer did not become ready")
 
     async def verify_browser(self, driver, *, require_focus=False):
         if not await self.observe_browser(driver, require_focus=require_focus):
-            raise ModeUnavailable("Model picker and editable composer are not ready")
+            raise ModeUnavailable("Visible editable composer is not ready")
 
 
 class ForegroundLease:
@@ -352,7 +358,7 @@ class OwnedDriverBrowser:
         self.recycle_recovered = 0
         self.last_recycle_probe = None
         self.last_prepare_probe = None
-        mode = os.getenv("KESTREL_UI_EXECUTION_MODE", "foreground")
+        mode = os.getenv("KESTREL_UI_EXECUTION_MODE", "background")
         if mode not in {"foreground", "background"}:
             raise ValueError("Invalid KESTREL_UI_EXECUTION_MODE")
         self.foreground = (BackgroundGate(guard, self.owns_worker_target)
@@ -376,7 +382,7 @@ class OwnedDriverBrowser:
             cdp_port=self.config.chrome.cdp_port, tab_mode="owned",
             instance_id=f"kestrel-rest-worker-{self.config.chrome.cdp_port}-{slot}",
             breakers=self.outer._breakers, parallel_tabs=True,
-            register_owned=False, owned_model_home=False, owned_ui_prepare=self.guard.prepare_browser,
+            register_owned=False, owned_model_home=True, owned_ui_prepare=self.guard.prepare_browser,
             submission_guard=self.guard.verify_browser,
             owned_background=True,
         )
@@ -393,6 +399,7 @@ class OwnedDriverBrowser:
                 foreground_gate=self.foreground,
             )
             self.tabs[slot] = (driver, worker)
+            logger.info("WARMUP_TARGET worker=%s target=%s",slot,driver.target_id)
         except BaseException as exc:
             known_owned = self.owns_worker_target(driver)
             if driver.target_id and not known_owned:
@@ -405,42 +412,60 @@ class OwnedDriverBrowser:
                 raise
             if known_owned and isinstance(exc, (ModeUnavailable,AuthExpiredError,RateLimitError)):
                 if isinstance(exc,AuthExpiredError):
-                    self.guard.block_auth()
+                    self.guard.block_auth(getattr(exc,"code","auth_required"))
                 if isinstance(exc,RateLimitError) and not getattr(exc,"local_cooldown",False):
                     self.guard.note_rate_limit(exc.retry_after)
                 raise CleanCreateFailure("Owned readiness failed; target removal verified") from exc
             raise
 
     async def prepare(self, slot):
-        driver, _ = self.tabs[slot]
-        # Warmup is read-only except for target-scoped focus setup. Draft
-        # archiving belongs to the request path, not background preparation.
+        from pathlib import Path
+        from urllib.parse import urlsplit
+        from .lock_resolver import MutationLock, resolve_mutation_lock
+        driver, worker = self.tabs[slot]
+        logger.info("WARMUP_STARTED worker=%s target=%s", slot,driver.target_id)
+        warm_started=time.monotonic()
         try:
-            await self.guard.verify_browser(driver)
-            if isinstance(self.foreground, BackgroundGate):
-                from .lock_resolver import MutationLock,resolve_mutation_lock
-                key=resolve_mutation_lock(driver,True)
-                async with MutationLock(*key):
-                    if resolve_mutation_lock(driver,True)!=key:
-                        raise ForegroundUnavailable("Warm target changed")
-                    async with self.foreground.scope(driver, preparation=True) as lease:
-                        await self._warm_blank(driver,lease,allow_navigation=False)
-        except (ModeUnavailable,AuthExpiredError,RateLimitError) as exc:
-            if not self.owns_worker_target(driver):
-                raise
-            if isinstance(exc,AuthExpiredError):
-                self.guard.block_auth()
-            if isinstance(exc,RateLimitError) and not getattr(exc,"local_cooldown",False):
-                self.guard.note_rate_limit(exc.retry_after)
-            from .draft_recovery import readiness_flags_expression
-            try:
-                flags=await driver._js_strict(readiness_flags_expression(),timeout=3)
-                if isinstance(flags,dict):
-                    self.last_prepare_probe={k:v for k,v in flags.items() if type(v) is bool}
-                    logger.warning("Warm preparation flags: %s",json.dumps(self.last_prepare_probe,sort_keys=True))
-            except Exception:
-                pass
-            raise TransientPrepareFailure("Owned warm readiness not confirmed") from exc
+            prompt = Path(os.getenv("KESTREL_WARMUP_PROMPT_FILE", "/data/config/warmup_prompt.txt")).read_text().strip()
+            if not prompt:
+                raise ValueError("Empty warmup prompt")
+            async with MutationLock(*resolve_mutation_lock(driver, True)):
+                async with self.foreground.scope(driver) as lease:
+                    await lease.verify()
+                    phase=time.monotonic()
+                    raw = await worker._bridge_collect(prompt, "gpt-6.2", 90)
+                    logger.info("WARMUP_PHASE worker=%s stage=send_and_sse elapsed_ms=%.3f",slot,(time.monotonic()-phase)*1000)
+                from .json_bridge import reply_object, reply_shape
+                logger.info("WARMUP_REPLY worker=%s shape=%s chars=%s",slot,reply_shape(raw),len(raw))
+                if reply_object(raw) != {"content":"READY","tool_calls":[]}:
+                    raise ValueError("Warmup response mismatch")
+                phase=time.monotonic()
+                cid = urlsplit(await driver._js_strict("location.href",timeout=4)).path.rstrip("/").split("/")[-1]
+                if not ID_RE.fullmatch(cid) or not driver._is_url_at_conversation(await driver._js_strict("location.href"),cid):
+                    raise ValueError("Warmup conversation not confirmed")
+                driver._current_conv_id = cid
+                logger.info("WARMUP_PHASE worker=%s stage=conversation_verified elapsed_ms=%.3f",slot,(time.monotonic()-phase)*1000)
+                phase=time.monotonic()
+                from .model_modes import UI, resolve_mode
+                _, _, effort = resolve_mode(os.getenv("KESTREL_WARMUP_MODEL", "GPT-6.2-instant"))
+                async with self.foreground.scope(driver) as model_lease:
+                    await model_lease.verify()
+                    async with asyncio.timeout(15):
+                        await UI(driver).set_effort(effort)
+                logger.info("WARMUP_MODEL_READY worker=%s effort=%s elapsed_ms=%.3f",slot,effort,(time.monotonic()-phase)*1000)
+                worker._init_warm_conv = cid
+                logger.info("WARMUP_READY worker=%s conversation_id=%s elapsed_ms=%.3f",slot,cid,(time.monotonic()-warm_started)*1000)
+        except Exception as exc:
+            if isinstance(exc,AuthExpiredError): self.guard.block_auth(getattr(exc,"code","auth_required"))
+            if isinstance(exc,RateLimitError): self.guard.note_rate_limit(exc.retry_after)
+            logger.warning("WARMUP_FAILED worker=%s type=%s reason=%s network_request_id=%s",slot,type(exc).__name__,getattr(exc,"reason","unavailable"),getattr(exc,"network_request_id",None))
+            raise TransientPrepareFailure("Warmup not verified") from exc
+
+    async def idle_safe(self, slot):
+        driver, _ = self.tabs[slot]
+        if not self.owns_worker_target(driver) or not driver.is_connected:
+            return False
+        return await driver._js_strict("""!document.querySelector('button[data-testid="stop-button"],button[aria-label*="Stop generating" i]')""",timeout=3) is True
 
     @staticmethod
     def recycle_safe_expression():
@@ -583,12 +608,12 @@ class OwnedDriverBrowser:
         if not self.owns_worker_target(driver) or not driver.is_connected:
             raise RuntimeError("Idle target disconnected or identity changed")
         await self.guard.verify_browser(driver)
-        if isinstance(self.foreground,BackgroundGate):
-            from .draft_recovery import inspect_fresh_or_draft
-            state=await inspect_fresh_or_draft(driver,False)
-            if not state or state.get("blank") is not True:
-                # Restore a verified archived plain draft in the same owned tab.
-                await self.prepare(slot)
+        worker=self.tabs[slot][1]
+        cid=getattr(worker,"_init_warm_conv",None)
+        if not cid or not driver._is_url_at_conversation(await driver._js_strict("location.href",timeout=3),cid):
+            raise RuntimeError("Warm conversation route not verified")
+        if await driver._js_strict("typeof window.sendMessage==='function'&&typeof window.setChatGPTModel==='function'&&typeof window.getChatGPTModel==='function'&&(typeof window.CGPT?.status!=='function'||window.CGPT.status()?.busy!==true)",timeout=3) is not True:
+            raise RuntimeError("Send or model helper unavailable or busy on warm tab")
         if not self.owns_worker_target(driver) or driver.target_id!=target:
             raise RuntimeError("Idle target changed during readiness probe")
 
@@ -630,7 +655,7 @@ class RestOwnedPool:
         self.runtime = outer._kestrel
         self.guard = AccountGuard(outer._breakers)
         self.sizing = plan(
-            requested=2, max_workers=2, min_workers=1, max_tabs=4, warm=2,
+            requested=int(os.getenv("KESTREL_MAX_WORKERS","8")), max_workers=int(os.getenv("KESTREL_MAX_WORKERS","8")), min_workers=1, max_tabs=int(os.getenv("KESTREL_MAX_WORKERS","8"))+2, warm=int(os.getenv("KESTREL_WARM_SPARES","2")),
             memory_high=.8, reserve_mib=640, per_tab_mib=160, workers_per_cpu=2,
             cpu_limit=cpu_budget(), ram_limit=memory_budget(),
         )
@@ -638,18 +663,20 @@ class RestOwnedPool:
         self._resource_sample=None
         self._cpu_ratio=0.0
         self.pool = DynamicPool(
-            self.browser, capacity=self.sizing["capacity"], idle_seconds=300,
+            self.browser, capacity=self.sizing["capacity"], idle_seconds=float(os.getenv("KESTREL_WORKER_IDLE_TTL","60")),
             memory_ratio=self.pressure_ratio, high=.8, low=.75,
-            warm_spares=self.sizing["workers"], prepare_delay=1, evict_idle_on_demand=True,
-            create_timeout=70, drop_timeout=15, fail_on_prepare=True,
-            evict_idle_under_pressure=True, replenish_idle=True, eager_replenish=True,
-            burst_reserve=self.sizing["workers"],
-            recycle_idle=isinstance(self.browser.foreground,BackgroundGate),recycle_parallel=2,
+            warm_spares=int(os.getenv("KESTREL_WARM_SPARES","2")), prepare_delay=0, evict_idle_on_demand=False,
+            create_timeout=120, drop_timeout=15, fail_on_prepare=True,
+            evict_idle_under_pressure=False, replenish_idle=False, eager_replenish=True,
+            burst_reserve=0,
+            recycle_idle=False,recycle_parallel=2,
             affinity_grace=1.0,recycle_timeout=45,critical=.90,
             adaptive=True,cpu_ratio=self.cpu_ratio,profile_resources=resources,
             submission_busy=lambda: bool(getattr(self.browser.foreground,"request_leases",0)),
             maintenance_allowed=lambda: not self.guard.auth_blocked and not self.guard.remaining() and self.outer._breakers.first_open() is None,
             protected_sessions=self.protected_sessions,
+            pinned_sessions=lambda: self.tool_chats.protected(),
+            prepare_parallel=int(os.getenv("KESTREL_WARMUP_PARALLEL","2")),
         )
         self.pool_acquire_seconds = 20
         self.engine = Dispatcher(
@@ -660,8 +687,10 @@ class RestOwnedPool:
         self.runtime.dispatcher_status = self.status
         self.runtime.execution_mode = "async-owned-tab-pool"
         self.runtime.browser_workers = self.sizing["workers"]
-        from .conversation_affinity import ConversationHistory
-        self.history = ConversationHistory()
+        from .conversation_affinity import ConversationHistory, PendingToolChats
+        tool_ttl=float(os.getenv("KESTREL_TOOL_PIN_TTL","21600"))
+        self.tool_chats=PendingToolChats(lifetime=tool_ttl)
+        self.history = ConversationHistory(lifetime=max(3600,tool_ttl) if tool_ttl>0 else float("inf"))
         self.history_matches = 0
         self.affinity_bindings = 0
         self.affinity_reuses = 0
@@ -670,6 +699,7 @@ class RestOwnedPool:
         self.prepare_reuses = 0
         self.prepare_errors = 0
         self.anchor_ready = False
+        self.anchor_error = None
         self.auth_recoveries = 0
         self.anchor_recovery_attempts = 0
         self.supervisor_restart_state = "idle"
@@ -692,7 +722,7 @@ class RestOwnedPool:
             return 1.0
         values = resources()
         current, limit = values["ram_bytes"], values["ram_limit_bytes"]
-        return current / limit if current is not None and limit else 1.0
+        return current / (limit or memory_budget()) if current is not None else 1.0
 
     async def _recover_anchor(self):
         driver=self.outer._driver
@@ -707,9 +737,11 @@ class RestOwnedPool:
             if not await driver.recover_auth():
                 return False
             self.guard.auth_blocked=False
+            self.guard.auth_reason="auth_required"
             self.auth_recoveries+=1
         await self.guard.prepare_browser(driver,timeout=10)
         self.anchor_ready=True
+        self.anchor_error=None
         if not self.pool.closed:
             await self.pool.start()
         return True
@@ -734,15 +766,18 @@ class RestOwnedPool:
                     async with asyncio.timeout(20):
                         await self._recover_anchor()
                 except Exception as exc:
+                    self.anchor_error=exc.with_traceback(None)
                     logger.info("Sign-in readiness recovery deferred: %s",type(exc).__name__)
 
     async def lifecycle(self, app):
         try:
             await self.guard.prepare_browser(self.outer._driver)
             self.anchor_ready=True
-        except (AuthExpiredError, RateLimitError):
+        except (AuthExpiredError, RateLimitError) as exc:
+            self.anchor_error=exc.with_traceback(None)
             logger.warning("Account guard blocked pool preparation")
-        except Exception:
+        except Exception as exc:
+            self.anchor_error=exc.with_traceback(None)
             logger.warning("Existing sign-in target UI not ready; background supervisor will recheck")
         if self.anchor_ready:
             await self.pool.start()
@@ -799,8 +834,13 @@ class RestOwnedPool:
             "pool_waiting_requests": sum(self.pool.waiters.values()),
             "pool_acquire_timeout_seconds": self.pool_acquire_seconds,
             "pool_preparing": self.pool.creating or bool(self.pool.recycling),
+            "warmup_inflight": len(self.pool.preparing),
+            "warmup_parallel_limit": self.pool.prepare_parallel,
             "pool_retiring_tabs": len(self.pool.retiring),
             "idle_ttl_seconds": self.pool.idle_seconds,
+            "tool_pinned_chats": len(self.tool_chats.protected()),
+            "pending_tool_calls": sum(len(ids) for ids,_ in self.tool_chats.pending.values()),
+            "tool_pin_ttl_seconds": self.tool_chats.lifetime,
             "prepared_conversations": self.prepared_conversations,
             "prepare_reuses": self.prepare_reuses,
             "prepare_errors": self.prepare_errors,
@@ -894,7 +934,11 @@ class RestOwnedPool:
         except RateLimitError as exc:
             return self.error(429, "rate_limit_exceeded", str(exc), exc.retry_after)
         except AuthExpiredError as exc:
-            return self.error(401, "auth_required", str(exc))
+            return self.outer._error_response(exc)
+        if not self.outer._driver.is_connected:
+            return self.error(503, "browser_disconnected", "Browser connection unavailable; message not submitted")
+        if not self.anchor_ready and self.anchor_error is not None:
+            return self.outer._error_response(self.anchor_error)
         if self.pool.closed:
             return self.error(503, "pool_unavailable", "Browser pool unavailable; message not submitted")
         if self.outer._breakers.first_open() is not None:
@@ -1028,7 +1072,7 @@ class RestOwnedPool:
             key = self.session_key(body)
             scope = match = None
             authorization = request.headers.get("Authorization")
-            if json_bridge.enabled() and authorization and not key.startswith("conversation:"):
+            if json_bridge.enabled() and authorization:
                 from .model_modes import resolve_mode
                 model, temporary, _ = resolve_mode(
                     body.get("model", self.outer._config.chatgpt.default_model),
@@ -1037,8 +1081,10 @@ class RestOwnedPool:
                            or (body.get("metadata") or {}).get("project_id")
                            or self.outer._config.chatgpt.default_project_id)
                 if not temporary and not project:
-                    scope = (authorization, model)
+                    scope = (authorization, "normal-chat")
                     match = self.history.match(scope, body["messages"])
+                    if match and key.startswith("conversation:") and key != "conversation:" + match[0]:
+                        match = None
                     if match:
                         key = "conversation:" + match[0]
         except (ValueError, TypeError, RecursionError):
@@ -1063,6 +1109,8 @@ class RestOwnedPool:
                 mark("pool_acquire_start")
                 async with self.pool.lease(session=key, timeout=self.pool_acquire_seconds) as (slot, worker):
                     mark("pool_acquire_end")
+                    from .kestrel import audit_event
+                    audit_event("worker_assigned",worker_id=slot)
                     if (error := self.guard_response()) is not None:
                         return error
                     if match:
@@ -1071,12 +1119,15 @@ class RestOwnedPool:
                                               "Conversation advanced while queued; message not submitted")
                         request["kestrel_history_match"] = match
                         self.history_matches += 1
+                        import os
+                        if os.getenv("KESTREL_CONTEXT_PRISM", "1") == "1":
+                            reference = self.history.catalog_reference(scope, body["messages"], match, body)
+                            if reference:
+                                request["kestrel_tool_catalog_reference"] = reference
                     before = worker._successful_responses
-                    try:
-                        response = await worker._handle_chat(request)
-                    finally:
-                        if key.startswith("conversation:"):
-                            self.history.forget(key.removeprefix("conversation:"))
+                    response = await worker._handle_chat(request)
+                    if worker._successful_responses > before and key.startswith("conversation:"):
+                        self.history.forget(key.removeprefix("conversation:"))
                     if worker._successful_responses > before:
                         self.outer._successful_responses += worker._successful_responses - before
                         self.outer._last_successful_send_at = worker._last_successful_send_at
@@ -1100,8 +1151,12 @@ class RestOwnedPool:
                                 if not await self.pool.rebind(slot, key, target_key):
                                     raise RuntimeError("Conversation affinity owner conflict")
                                 reply = response.pop("kestrel_history_reply", None)
-                                if scope is not None and reply is not None:
-                                    self.history.remember(scope, body["messages"], reply, cid.lower())
+                                if reply is not None:
+                                    self.tool_chats.update(cid.lower(),body["messages"],reply)
+                                    if scope is not None:
+                                        reference = request.get("kestrel_tool_catalog_reference") or {}
+                                        self.history.remember(scope, body["messages"], reply, cid.lower(),
+                                            body=body, catalog_reuses=reference.get("reuse_count", 0))
                                 if key != target_key:
                                     self.affinity_bindings += 1
                                 elif had_owner:
@@ -1125,7 +1180,7 @@ class RestOwnedPool:
                 logger.warning("Owned pool operation failed: %s", type(exc).__name__)
                 if (error := self.guard_response()) is not None:
                     return error
-                return self.error(503, "pool_unavailable", "Browser pool operation failed; no automatic retry")
+                return self.outer._error_response(exc)
             finally:
                 trace = active_trace.get()
                 if trace:

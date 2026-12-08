@@ -292,7 +292,7 @@ def uses_plain_text(body):
     return response_format["type"] == "text" and tools_disabled
 
 
-def prompt(body,model,*,continuation=False,previous_tool_calls=None):
+def prompt(body,model,*,continuation=False,previous_tool_calls=None,tool_catalog_reference=None):
     # Forward only protocol data, never Authorization, routing IDs or arbitrary metadata.
     messages,_=normalize_messages(body["messages"])
     context = ("The earlier turns are already in this browser conversation. "
@@ -314,6 +314,15 @@ def prompt(body,model,*,continuation=False,previous_tool_calls=None):
              "tool_choice":body.get("tool_choice") or ("auto" if body.get("tools") else "none"),
              "parallel_tool_calls":body.get("parallel_tool_calls",True),
              "response_format":body.get("response_format") or {"type":"text"}}
+    if continuation and tool_catalog_reference:
+        request.pop("tools")
+        request["tool_catalog_reference"] = {
+            "sha256": tool_catalog_reference["sha256"],
+            "names": tool_catalog_reference["names"],
+        }
+        context += ("The tool catalog is unchanged from the verified earlier turn in this conversation. "
+                    "Use only the currently listed names and their exact previous definitions. "
+                    "If a definition is unavailable or uncertain, do not invent a function call. ")
     # Put the contract before the potentially long caller history and repeat
     # a short reminder after it. These are textual instructions, not a real
     # provider-enforced response schema or system message.

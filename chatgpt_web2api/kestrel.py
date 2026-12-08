@@ -15,6 +15,33 @@ from aiohttp import web
 logger = logging.getLogger(__name__)
 active_trace = contextvars.ContextVar("kestrel_trace", default=None)
 
+def live_log(request_id, event, **fields):
+    if os.getenv("KESTREL_LIVE_LOG","1") != "1":
+        return
+    try:
+        import re
+        def clean(v):
+            if isinstance(v,dict):
+                return {k:("[REDACTED]" if re.search(r"authorization|cookie|password|api[_-]?key|access[_-]?token|refresh[_-]?token|secret",str(k),re.I) else clean(x)) for k,x in v.items()}
+            if isinstance(v,list): return [clean(x) for x in v]
+            if isinstance(v,str):
+                return re.sub(r"(?i)Bearer [A-Za-z0-9._~+/-]+|sk-[A-Za-z0-9_-]{12,}", "[REDACTED]", v)
+            return v
+        logger.info("LIVE %s",json.dumps(clean({"ts":time.time(),"request_id":request_id,"event":event,**fields}),ensure_ascii=False,separators=(",",":")))
+    except Exception:
+        logger.warning("Live log encoding failed")
+
+def live_payload(request_id,event,data):
+    if data is None: return
+    try:
+        if isinstance(data,bytes): data=data.decode("utf-8",errors="replace")
+        if isinstance(data,str):
+            try: data=json.loads(data)
+            except ValueError: pass
+        live_log(request_id,event,body=data)
+    except Exception:
+        logger.warning("Live payload unavailable")
+
 def record_request_shape(body):
     trace=active_trace.get()
     if trace is None or trace.get("closed") or "request_shape" in trace:return
@@ -31,6 +58,7 @@ def audit_event(event, **fields):
     """Fixed internal event labels and metadata only; never raw payloads."""
     trace=active_trace.get()
     if trace is None or trace.get("closed"):return
+    live_log(trace["id"],event,**fields)
     logger.info("API event id=%s event=%s details=%s",trace["id"],event,
                 json.dumps(fields,ensure_ascii=True,separators=(",",":")))
 
@@ -55,6 +83,8 @@ def mark(name, replace=False):
         attempt=trace.get("_bridge_active_attempt")
         if attempt is not None and name in ("send_start","submitted","acknowledged"):
             attempt["submission_state"]={"send_start":"uncertain","submitted":"submitted","acknowledged":"acknowledged"}[name]
+        if name not in trace["marks"] and name != "last_content":
+            live_log(trace["id"],name,elapsed_ms=round((time.monotonic()-trace["marks"]["received"])*1000,3))
         if replace:
             trace["marks"][name] = time.monotonic()
         else:
@@ -191,13 +221,21 @@ class Runtime:
                             json.dumps(_audit_response(response),ensure_ascii=True))
             return response
         request_id=uuid.uuid4().hex
+        live_log(request_id,"incoming",route=route,method=request.method)
         if (error := self.check_auth(request)) is not None:
             error.headers["X-Request-ID"]=request_id
+            live_log(request_id,"rejected",status=error.status,reason="authentication")
             logger.info("API rejected id=%s route=%s status=%s reason=authentication",request_id,route,error.status)
             return error
+        from pathlib import Path
+        runtime=os.getenv("RUNTIME_DIRECTORY")
+        if runtime and (Path(runtime)/"engine-paused").exists():
+            live_log(request_id,"rejected",status=503,reason="engine_paused")
+            return web.json_response({"error":{"message":"Engine paused for manual browser use","type":"server_error","code":"engine_paused","request_id":request_id}},status=503,headers={"X-Request-ID":request_id,"x-should-retry":"false"})
         if self.inflight >= self.limit:
             self.rejected += 1
             self.status["queue_full"] += 1
+            live_log(request_id,"rejected",status=503,reason="queue_full")
             logger.info("API rejected id=%s route=%s status=503 reason=queue_full",request_id,route)
             return web.json_response({"error":{"message":"Local queue capacity reached; message not submitted","code":"queue_full","type":"server_error"}}, status=503, headers={"x-should-retry":"false","X-Request-ID":request_id})
         trace = {"id":request_id, "route":route, "marks":{"received":time.monotonic()}, "cdp_calls":0, "methods":Counter()}
@@ -207,8 +245,12 @@ class Runtime:
         response = None
         audit_event("received",route=route,body_bytes=request.content_length)
         try:
+            if os.getenv("KESTREL_LOG_REQUEST_BODY","1") == "1":
+                live_payload(request_id,"request_body",await request.read())
             response = await handler(request)
             pending=response.get("bridge_pending_sse")
+            if os.getenv("KESTREL_LOG_RESPONSE_BODY","1") == "1":
+                live_payload(request_id,"response_body",pending if pending is not None else getattr(response,"body",None))
             if pending is not None:
                 # The dispatcher/owned lease has returned; only HTTP delivery
                 # remains. Let aiohttp finalize EOF after middleware returns.
@@ -233,6 +275,23 @@ class Runtime:
             status = "stream_error" if response.get("send_failed", False) else str(response.status)
             if not response.prepared:
                 response.headers["X-Request-ID"] = trace["id"]
+            if trace.get("sse_done_wall_ns") and not response.get("send_failed",False) and response.status < 400:
+                # Complete the actual aiohttp write before recording delivery.
+                # write_eof is idempotent for a stream already finalized.
+                try:
+                    if not response.prepared:
+                        await response.prepare(request)
+                    await response.write_eof()
+                except BaseException as exc:
+                    audit_event("client_delivery_failed",reason=type(exc).__name__,
+                                network_request_id=trace.get("sse_network_request_id"))
+                    raise
+                delivered_ns=trace.get("client_delivery_wall_ns") or time.time_ns()
+                delivered_mono=trace.get("client_delivery_monotonic") or time.monotonic()
+                audit_event("client_delivery",network_request_id=trace.get("sse_network_request_id"),
+                            sse_done_wall_ns=trace["sse_done_wall_ns"],client_delivery_wall_ns=delivered_ns,
+                            sse_to_delivery_ms=round((delivered_mono-trace["sse_done_monotonic"])*1000,3),
+                            delivery_boundary="server_write_eof")
             return response
         except web.HTTPException as exc:
             response=exc
@@ -244,6 +303,7 @@ class Runtime:
             raise
         finally:
             mark("finished")
+            live_log(request_id,"result",status=status,http_status=response.status if response is not None else None)
             trace["closed"] = True
             stamps = trace["marks"]
             pairs = {

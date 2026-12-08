@@ -98,6 +98,9 @@ class CaptureScope:
         self.observed_status: int | None = None
         self.reformatted_uuid: str | None = None
         self.capture_reason = "no_send_post"
+        from .network_reply import NetworkReply
+        self.network = NetworkReply(conversation_id)
+        self.network_task = None
 
     def _arm(self) -> None:
         """Resolve the wait future when a result lands or the scope closes."""
@@ -115,6 +118,8 @@ class CaptureScope:
         # If wait_for_captured_uuid is still awaiting, unblock it with no UUID.
         if self._future is not None and not self._future.done():
             self._future.set_result(CaptureResult(reason="scope_closed"))
+        if self.network_task is not None and not self.network_task.done():
+            self.network_task.cancel()
         self._listener._clear_active_scope(self)
 
     def _resolve(self, result: CaptureResult) -> None:
@@ -162,6 +167,9 @@ class IdentityListener:
         # Register the handler on the driver's dispatch table.
         d._cdp_event_handlers["Network.requestWillBeSent"] = self._on_request_will_be_sent
         d._cdp_event_handlers["Network.responseReceived"] = self._on_response_received
+        d._cdp_event_handlers["Network.dataReceived"] = self._on_data_received
+        d._cdp_event_handlers["Network.loadingFailed"] = self._on_loading_failed
+        d._cdp_event_handlers["Network.loadingFinished"] = self._on_loading_finished
         # Enable the Network domain with POST-body capture.
         try:
             await d._cdp(
@@ -181,6 +189,8 @@ class IdentityListener:
         d = self._driver
         d._cdp_event_handlers.pop("Network.requestWillBeSent", None)
         d._cdp_event_handlers.pop("Network.responseReceived", None)
+        for event in ("Network.dataReceived","Network.loadingFailed","Network.loadingFinished"):
+            d._cdp_event_handlers.pop(event,None)
         self._ready = False
 
     def is_alive(self) -> bool:
@@ -262,17 +272,11 @@ class IdentityListener:
         if scope is None or scope.future is None:
             return None
         try:
-            result = await asyncio.wait_for(scope.future, timeout=timeout)
+            result = await asyncio.wait_for(asyncio.shield(scope.future), timeout=timeout)
+            if scope is not self._active_scope or scope._closed or scope.send_posts != 1:
+                return None
             return result.uuid
         except TimeoutError:
-            if (scope is self._active_scope and not scope._closed
-                    and scope.send_posts == 1 and scope.reformatted_uuid
-                    and scope.observed_status is not None
-                    and 200 <= scope.observed_status < 300):
-                self.capture_success_count += 1
-                logger.info("identity_capture: one send POST returned HTTP %d (seq=%d)",
-                            scope.observed_status, scope.send_sequence_id)
-                return scope.reformatted_uuid
             self.capture_missed_count += 1
             self._record_fallback_reason("capture_timeout")
             logger.info(
@@ -280,6 +284,22 @@ class IdentityListener:
                 timeout, scope.send_sequence_id, scope.send_posts, scope.capture_reason,
             )
             return None
+
+    def _resolve_reformatted(self, scope: CaptureScope) -> None:
+        # Same compatibility rule as before, but resolve when BOTH the
+        # scoped POST parse and its own HTTP acceptance are available.
+        if (scope is self._active_scope and not scope._closed
+                and scope.send_posts == 1 and scope.reformatted_uuid
+                and scope.observed_request_id
+                and scope.observed_status is not None
+                and 200 <= scope.observed_status < 300
+                and scope.future is not None and not scope.future.done()):
+            self.capture_success_count += 1
+            scope._resolve(CaptureResult(uuid=scope.reformatted_uuid,
+                reason="reformatted_http_accepted", candidate_count=1,
+                request_id=scope.observed_request_id))
+            logger.info("identity_capture: one send POST returned HTTP %d (seq=%d request_id=%s)",
+                        scope.observed_status, scope.send_sequence_id, scope.observed_request_id)
 
     def _clear_active_scope(self, scope: CaptureScope) -> None:
         """Internal: called by CaptureScope.close() to clear the active ref."""
@@ -315,6 +335,11 @@ class IdentityListener:
             scope.send_posts += 1
             if scope.send_posts == 1:
                 scope.observed_request_id = params.get("requestId")
+            else:
+                scope.capture_reason = "multiple_send_posts"
+                scope.network.fail("multiple_send_posts")
+                scope._resolve(CaptureResult(reason="multiple_send_posts", candidate_count=scope.send_posts))
+                return
             scope.capture_reason = "processing"
             # Promising — schedule the heavy parse off the reader loop.
             loop = asyncio.get_event_loop()
@@ -330,8 +355,73 @@ class IdentityListener:
         params = msg.get("params") or {}
         if params.get("requestId") == scope.observed_request_id:
             status = (params.get("response") or {}).get("status")
-            if isinstance(status, int):
+            if isinstance(status, (int,float)):
                 scope.observed_status = status
+            self._resolve_reformatted(scope)
+            mime = (params.get("response") or {}).get("mimeType","")
+            if (scope.send_posts == 1 and status == 200 and mime.startswith("text/event-stream")
+                    and not scope.network.opening and not scope.network.started):
+                scope.network.opening = True
+                scope.network_task = asyncio.create_task(self._open_network_stream(scope,params["requestId"]))
+            elif status != 200:
+                scope.capture_reason = "upstream_http_status"
+                scope.network.fail("upstream_http_status")
+                scope._resolve(CaptureResult(reason="upstream_http_status", request_id=scope.observed_request_id))
+
+    async def _open_network_stream(self, scope, request_id):
+        try:
+            result = await self._driver._cdp("Network.streamResourceContent",{"requestId":request_id},timeout=5,_retry=False)
+            if scope._closed or scope is not self._active_scope:
+                return
+            if "error" in result or "result" not in result:
+                scope.network.fail("stream_capture_unavailable")
+                return
+            n=scope.network
+            n.started=True
+            n.feed_b64(result["result"].get("bufferedData"))
+            for data in n.pending:
+                n.feed_b64(data)
+            n.pending.clear()
+            if n.loading_finished and not n.done:
+                n.fail("stream_ended_without_done")
+            n.changed.set()
+        except Exception:
+            scope.network.fail("stream_capture_failed")
+
+    def _network_scope(self,msg):
+        scope=self._active_scope
+        if scope is None or scope._closed or scope.send_posts != 1:
+            return None
+        if (msg.get("params") or {}).get("requestId") != scope.observed_request_id:
+            return None
+        return scope
+
+    def _on_data_received(self,msg):
+        scope=self._network_scope(msg)
+        if scope is None: return
+        data=msg["params"].get("data")
+        if not data: return
+        n=scope.network
+        if n.started:
+            n.feed_b64(data)
+        elif n.opening:
+            n.pending_bytes+=len(data)
+            if n.pending_bytes>24*1024*1024:
+                n.fail("stream_size_limit")
+                return
+            n.pending.append(data)
+
+    def _on_loading_failed(self,msg):
+        scope=self._network_scope(msg)
+        if scope is not None:
+            scope.network.fail("network_loading_failed")
+
+    def _on_loading_finished(self,msg):
+        scope=self._network_scope(msg)
+        if scope is not None:
+            scope.network.loading_finished = True
+            if scope.network.started and not scope.network.done:
+                scope.network.fail("stream_ended_without_done")
 
     async def _process_send_post(self, scope: CaptureScope, msg: dict, url: str) -> None:
         """Heavy parse + validation, scheduled off the reader loop.
@@ -388,7 +478,7 @@ class IdentityListener:
             # text-hash match if available (failure-mode D: multiple POSTs).
             parts = (m0.get("content") or {}).get("parts") or []
             body_text = "\n".join(str(p) for p in parts if isinstance(p, str))
-            if scope is not self._active_scope or scope._closed:
+            if scope is not self._active_scope or scope._closed or scope.send_posts != 1:
                 return
             actual = normalize_sent_text(body_text)
             if not actual.strip():
@@ -412,6 +502,7 @@ class IdentityListener:
                         f"text_mismatch expected_chars={len(expected)} actual_chars={len(actual)} "
                         f"first_difference={difference}"
                     )
+                    self._resolve_reformatted(scope)
                     return
                 logger.info("identity_capture: matched after trimming outer whitespace (seq=%d)",
                             scope.send_sequence_id)

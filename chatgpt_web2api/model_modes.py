@@ -17,6 +17,10 @@ class ModeUnavailable(RuntimeError):
 
 class ModelPickerUnavailable(ModeUnavailable):
     """The requested public model menu could not be verified before sending."""
+    def __init__(self, message, *, reason=None, helper_code=None):
+        super().__init__(message)
+        self.reason=reason
+        self.helper_code=helper_code
 
 class ForegroundUnavailable(ModeUnavailable):
     """The owned browser tab could not be focused before sending."""
@@ -47,7 +51,8 @@ def timed_phase(name):
 
 
 class UI:
-    PICKER = """[...document.querySelectorAll('button[aria-label="Select ChatGPT model"]')].find(e=>e.getClientRects().length&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0)"""
+    # Ignore hidden duplicate home/thread composers and covered controls.
+    PICKER = """(()=>{const a=[...document.querySelectorAll('button[aria-label="Select ChatGPT model"]')].filter(e=>{const r=e.getBoundingClientRect();return e.isConnected&&r.width>0&&r.height>0&&getComputedStyle(e).visibility==='visible'&&!e.closest('[inert],[aria-hidden=true]')&&!e.matches(':disabled,[aria-disabled=true]')});const open=a.filter(e=>e.getAttribute('aria-expanded')==='true');if(open.length===1)return open[0];const hit=a.filter(e=>{const r=e.getBoundingClientRect();return e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))});return hit.length===1?hit[0]:undefined})()"""
     POWER = """[...document.querySelectorAll('[role=menuitem][aria-label=Power]')].find(e=>e.getClientRects().length&&getComputedStyle(e).visibility==='visible')"""
     SLIDER = """[...document.querySelectorAll('[role=slider][aria-valuemin="0"][aria-valuemax="2"]')].find(e=>e.getClientRects().length&&getComputedStyle(e).visibility==='visible')"""
     PRIVACY = """[...document.querySelectorAll('button')].find(e=>e.innerText.trim()==='Personalization'&&e.getClientRects().length)"""
@@ -207,44 +212,43 @@ class UI:
             await self.click(self.POWER,hover=True)
         await self.wait(self.SLIDER)
 
+    def picker_snapshot(self):
+        return ("(()=>{const e="+self.PICKER+";if(!e)return null;"
+                "return {document:performance.timeOrigin,route:location.href,id:e.id,"
+                "label:e.innerText.trim().toLowerCase(),effort:e.getAttribute('data-selected-reasoning-effort'),"
+                "closed:e.getAttribute('aria-expanded')==='false'};})()")
+
+    @staticmethod
+    def snapshot_effort(state):
+        if not isinstance(state,dict) or state.get("closed") is not True:
+            return None
+        label=state.get("label")
+        raw=state.get("effort")
+        aliases={"none":"instant","instant":"instant","medium":"medium","high":"high"}
+        labeled=label if label in ("instant","medium","high") else None
+        attributed=aliases.get(raw)
+        if labeled and attributed and labeled!=attributed:
+            return None
+        if labeled:
+            return labeled
+        if label in ("thinking","gpt-6.2","gpt-6.2 thinking"):
+            return attributed
+        return None
+
+    @staticmethod
+    def snapshot_identity(state):
+        if not isinstance(state,dict) or not state.get("id") or not state.get("route"):
+            return None
+        if not isinstance(state.get("document"),(int,float)):
+            return None
+        return (state["document"],state["route"],state["id"])
+
     @timed_phase("model_effort_ms")
     async def set_effort(self,effort):
-        value={"instant":0,"medium":1,"high":2}[effort]
-        family=self.radio("GPT-6.2")
-        try:
-            await self.open_family_menu(family)
-            with measure_phase("model_selection_read_ms"):
-                correct=self.checked(family)+"&&("+self.LABEL+")?.innerText.trim().toLowerCase()==="+json.dumps(effort)
-                # The common case verifies both the selected family and the
-                # requested effort in one live read, not a cached preference.
-                if await self.js(correct) is True:
-                    return
-                await self.select_radio(self.PICKER,family)
-                if await self.js(correct) is True:
-                    return
-            await self.open_power()
-            current=await self.js("("+self.SLIDER+")?.getAttribute('aria-valuenow')")
-            if current not in {"0","1","2"}:
-                raise ModeUnavailable("Thinking slider state invalid")
-            if current==str(value):
-                return
-            if not await self.js("(()=>{const e="+self.SLIDER+";if(!e)return false;e.focus();return document.activeElement===e})()"):
-                raise ModeUnavailable("Thinking slider not focusable")
-            step=1 if value>int(current) else -1
-            for expected in range(int(current)+step,value+step,step):
-                # Verify each input against the real slider before another.
-                if await self.js("("+self.SLIDER+")===document.activeElement") is not True:
-                    raise ModeUnavailable("Thinking slider lost focus")
-                await self.key("ArrowRight" if step==1 else "ArrowLeft",39 if step==1 else 37)
-                await self.wait("("+self.SLIDER+")?.getAttribute('aria-valuenow')==="+json.dumps(str(expected)))
-            await self.close_menu()
-            await self.open_family_menu(family)
-            await self.wait(self.checked(family))
-            if await self.js(correct) is not True:
-                await self.open_power()
-                await self.wait("("+self.SLIDER+")?.getAttribute('aria-valuenow')==="+json.dumps(str(value)))
-        finally:
-            await self.close_menu()
+        # The console getter and effort-only setter verify the current model
+        # without switching model family. No manual picker fallback.
+        from .console_helpers import set_console_model
+        await set_console_model(self.d, "gpt-6.2", effort)
 
     @timed_phase("privacy_validation_ms")
     async def unpersonalized(self):

@@ -189,4 +189,4 @@ def stream_response(response):
 
 
 def stream_error(error):
-    return encode_events([("error", {k: error.get(k) for k in ("code", "message", "param")})])
+    return encode_events([("error", {k: error.get(k) for k in ("code", "message", "param", "request_id", "network_request_id", "conversation_id", "reason", "stage", "message_submitted", "retryable", "http_status") if k in error})])

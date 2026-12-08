@@ -1,0 +1,2 @@
+FROM kestrel:github-c9d1989-model-lifecycle-v6
+COPY chatgpt_web2api/api_errors.py chatgpt_web2api/api_gateway.py chatgpt_web2api/api_server.py chatgpt_web2api/cdp_driver.py chatgpt_web2api/rest_owned_pool.py chatgpt_web2api/rest_driver_queue.py chatgpt_web2api/responses_adapter.py chatgpt_web2api/server_login.py /app/chatgpt_web2api/

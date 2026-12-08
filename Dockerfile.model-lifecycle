@@ -1,0 +1,2 @@
+FROM kestrel:github-c9d1989-sse-concurrent-v5
+COPY chatgpt_web2api/model_modes.py chatgpt_web2api/rest_owned_pool.py chatgpt_web2api/dynamic_pool.py chatgpt_web2api/conversation_affinity.py chatgpt_web2api/cdp_driver.py chatgpt_web2api/api_server.py /app/chatgpt_web2api/

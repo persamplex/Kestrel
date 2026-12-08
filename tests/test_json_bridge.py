@@ -21,6 +21,15 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(wire["request"]["tools"],body["tools"])
         self.assertNotIn("max_completion_tokens",wire["request"])
         self.assertEqual(bridge.ignored(body),["max_completion_tokens","reasoning_effort","stream_options.include_usage"])
+    def test_context_prism_wire_keeps_full_local_validation(self):
+        reference={"sha256":"abc","names":["lookup"],"reuse_count":1}
+        wire=json.loads(bridge.prompt(BODY,BODY["model"],continuation=True,tool_catalog_reference=reference))
+        self.assertNotIn("tools",wire["request"])
+        self.assertEqual(wire["request"]["tool_catalog_reference"]["names"],["lookup"])
+        self.assertEqual(wire["request"]["tool_choice"],"auto")
+        self.assertEqual(bridge.parse_reply(CALL,BODY)[1],"tool_calls")
+        self.assertEqual(json.loads(bridge.prompt(BODY,BODY["model"],tool_catalog_reference=reference))["request"]["tools"],BODY["tools"])
+
     def test_contract_precedes_history_and_repeated_at_end(self):
         wire=bridge.prompt(BODY,BODY["model"])
         obj=json.loads(wire)
@@ -189,9 +198,12 @@ class BridgeHTTPTests(fixture.OwnedPoolTests):
             if d._foreground_lease is not None:
                 await d._foreground_lease.verify();d._foreground_lease.release()
             if d._current_conv_id is None:d._current_conv_id=str(uuid.uuid4())
+            from chatgpt_web2api.kestrel import mark
+            mark("send_attempt")
             self.sent.append((d.target_id,d._current_conv_id,json.loads(text)))
             v=self.responses.pop(0)
             if isinstance(v,Exception):raise v
+            mark("submitted")
             if isinstance(v,tuple):
                 yield StreamChunk(delta=v[0])
                 yield StreamChunk(delta="",finish_reason="stop",final_text=v[1])
@@ -333,6 +345,26 @@ class BridgeHTTPTests(fixture.OwnedPoolTests):
         self.assertIn("data: [DONE]", await second.text())
         self.assertEqual(self.sent[0][:2], self.sent[-1][:2])
         self.assertEqual(self.sent[-1][2]["request"]["messages"], [followup])
+
+    async def test_context_prism_reuses_only_verified_catalog_and_refreshes(self):
+        self.responses=[ANSWER]*4
+        messages=list(BODY["messages"])
+        cid=None
+        with patch.dict(os.environ,{"KESTREL_CONTEXT_PRISM":"1"}):
+            for i in range(4):
+                first=await self.bridge_post({**BODY,"messages":messages,"stream":False})
+                self.assertEqual(first.status,200)
+                result=await first.json()
+                if cid is None: cid=result["conversation_id"]
+                self.assertEqual(result["conversation_id"],cid)
+                request=self.sent[-1][2]["request"]
+                if i in (0,3):
+                    self.assertEqual(request["tools"],BODY["tools"])
+                else:
+                    self.assertNotIn("tools",request)
+                    self.assertEqual(request["tool_catalog_reference"]["names"],["lookup"])
+                    self.assertEqual(request["messages"],[messages[-1]])
+                messages=[*messages,result["choices"][0]["message"],{"role":"user","content":f"next {i}"}]
 
     async def test_history_edit_uses_full_history_in_new_conversation(self):
         self.responses = [ANSWER, ANSWER]

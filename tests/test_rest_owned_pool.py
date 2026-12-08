@@ -74,6 +74,9 @@ class FixtureDriver:
 
     async def send_and_stream(self, text, **kwargs):
         await self._guard(self)
+        from chatgpt_web2api.kestrel import mark
+        mark("send_attempt")
+        mark("submitted")
         self.lab.calls.append((self.target_id, self._current_conv_id, text))
         if self._foreground_lease is not None:
             await self._foreground_lease.verify()
@@ -122,8 +125,11 @@ class OwnedPoolTests(unittest.IsolatedAsyncioTestCase):
             return d
 
         patches = [
-            patch.dict("os.environ", {"KESTREL_ASYNC_DRIVER_QUEUE":"pool","W2A_WARM_SHADOW":"0","KESTREL_UI_EXECUTION_MODE":"foreground"}),
+            patch.dict("os.environ", {"KESTREL_ASYNC_DRIVER_QUEUE":"pool","W2A_WARM_SHADOW":"0","KESTREL_UI_EXECUTION_MODE":"foreground","KESTREL_JSON_BRIDGE":"0","KESTREL_WORKER_IDLE_TTL":"300","KESTREL_LOG_REQUEST_BODY":"0","KESTREL_LOG_RESPONSE_BODY":"0"}),
             patch("chatgpt_web2api.rest_owned_pool.CDPDriver", side_effect=factory),
+            # This fixture tests request dispatch, not the live warmup prompt.
+            # Its fake browser has already verified readiness in connect().
+            patch("chatgpt_web2api.rest_owned_pool.OwnedDriverBrowser.prepare",new=AsyncMock()),
             patch("chatgpt_web2api.rest_owned_pool.cpu_budget", return_value=1.5),
             patch("chatgpt_web2api.rest_owned_pool.memory_budget", return_value=1280*1024*1024),
             patch("chatgpt_web2api.rest_owned_pool.resources", return_value={"ram_bytes":100,"ram_limit_bytes":1000}),
@@ -346,7 +352,8 @@ class OwnedPoolTests(unittest.IsolatedAsyncioTestCase):
         spare=self.api._async_queue.pool.spare
         self.api._async_queue.browser.tabs[spare][0]._ready["challenge"]=True
         r=await self.post("blocked")
-        self.assertEqual(r.status,401)
+        self.assertEqual(r.status,503)
+        self.assertEqual((await r.json())["error"]["code"],"cloudflare_challenge")
         self.assertEqual(len(self.calls),0)
         self.assertTrue(self.api._async_queue.guard.auth_blocked)
 

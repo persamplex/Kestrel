@@ -36,6 +36,14 @@ def main():
         raise SystemExit("Set W2A_API_KEYS to one or more comma-separated API keys")
 
     if sys.argv[1:] == ["health"]:
+        runtime=profile_state(config)/".login"
+        if (runtime/"engine-paused").exists() and (runtime/"engine-state").is_file() and (runtime/"engine-state").read_text().strip()=="paused":
+            import socket
+            with socket.create_connection(("127.0.0.1",6080),timeout=3):
+                pass
+            with socket.create_connection(("127.0.0.1",config.chrome.cdp_port),timeout=3):
+                pass
+            return
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         request = urllib.request.Request(
             "http://127.0.0.1:8080/health",

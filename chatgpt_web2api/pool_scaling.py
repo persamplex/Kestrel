@@ -27,7 +27,7 @@ def memory_budget(root=Path("/sys/fs/cgroup")):
             return value
     except (OSError, ValueError):
         pass
-    raise ValueError("finite cgroup memory.max required")
+    return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
 
 
 def plan(*, requested, max_workers, min_workers, max_tabs, warm, memory_high,

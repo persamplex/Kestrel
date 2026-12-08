@@ -1,0 +1,2 @@
+FROM kestrel:github-c9d1989-error-handler-v7
+COPY chatgpt_web2api/console_helpers.py chatgpt_web2api/model_modes.py chatgpt_web2api/cdp_driver.py chatgpt_web2api/api_errors.py chatgpt_web2api/rest_owned_pool.py chatgpt_web2api/console_diagnostics.py /app/chatgpt_web2api/

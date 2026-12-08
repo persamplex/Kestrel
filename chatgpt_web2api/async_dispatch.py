@@ -102,7 +102,9 @@ class Dispatcher:
 
     async def submit(self, session, run):
         if not isinstance(session,str) or not session or len(session)>256: raise ValueError("session")
-        job = Job(session,run,asyncio.get_running_loop().create_future())
+        from .kestrel import active_trace
+        trace = active_trace.get()
+        job = Job(session,run,asyncio.get_running_loop().create_future(),request_id=trace["id"] if trace else uuid.uuid4().hex)
         async with self.condition:
             if self.closed or len(self.pending)>=self.queue_limit:
                 exc=Busy("queue full or closed")

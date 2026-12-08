@@ -23,7 +23,7 @@ class RecycleQuarantined(Exception):
 
 class DynamicPool:
     def __init__(self,browser,*,capacity=12,idle_seconds=300,memory_ratio=lambda:0,
-                 high=.80,low=.65,clock=time.monotonic,poll=.1,warm_spares=1,prepare_delay=0,evict_idle_on_demand=False,create_timeout=12,drop_timeout=5,fail_on_prepare=False,evict_idle_under_pressure=False,replenish_idle=False,eager_replenish=False,probe_interval=30,burst_reserve=0,protected_sessions=lambda:(),recycle_idle=False,recycle_parallel=2,recycle_timeout=25,affinity_grace=1.0,critical=.90,maintenance_allowed=lambda:True,adaptive=False,cpu_ratio=lambda:0.0,profile_resources=None,submission_busy=lambda:False,maintenance_stagger=.5):
+                 high=.80,low=.65,clock=time.monotonic,poll=.1,warm_spares=1,prepare_delay=0,evict_idle_on_demand=False,create_timeout=12,drop_timeout=5,fail_on_prepare=False,evict_idle_under_pressure=False,replenish_idle=False,eager_replenish=False,probe_interval=30,burst_reserve=0,protected_sessions=lambda:(),pinned_sessions=lambda:(),recycle_idle=False,recycle_parallel=2,recycle_timeout=25,affinity_grace=1.0,critical=.90,maintenance_allowed=lambda:True,adaptive=False,cpu_ratio=lambda:0.0,profile_resources=None,submission_busy=lambda:False,maintenance_stagger=.5,prepare_parallel=1):
         if capacity<2 or idle_seconds<=0 or not 0<low<high<1 or not 1<=warm_spares<=capacity or prepare_delay<0 or create_timeout<=0 or drop_timeout<=0: raise ValueError("limits")
         self.browser=browser; self.capacity=capacity; self.idle_seconds=idle_seconds
         self.memory_ratio=memory_ratio; self.high=high; self.low=low; self.clock=clock; self.poll=poll
@@ -36,6 +36,7 @@ class DynamicPool:
         self.eager_replenish=eager_replenish
         self.burst_reserve=max(0,min(capacity-warm_spares,burst_reserve))
         self.protected_sessions=protected_sessions
+        self.pinned_sessions=pinned_sessions
         self.recycle_idle=recycle_idle
         self.recycle_parallel=max(1,recycle_parallel)
         self.recycle_timeout=recycle_timeout
@@ -63,12 +64,13 @@ class DynamicPool:
         self.current_ratio=0.0
         self.probe_interval=probe_interval
         self.spare_checked={}
+        self.spare_born={}
         self.checking=None
         self.next_prepare_at=0.0
         self.consecutive_prepare_failures=0
         self.pressure=False; self.evictions=0; self.created=0; self.hits=0; self.warm_hits=0
         self.peak_tabs=0; self.peak_leased=0; self.prepare_failures=0; self.cleanup_failures=0
-        self.creating=False; self.retiring=set()
+        self.preparing={}; self.prepare_parallel=max(1,min(capacity,int(prepare_parallel))); self.retiring=set()
         self.lifecycle_counts=Counter()
         self.lifecycle_timings={}
         self.last_prepare_failure=None
@@ -83,6 +85,10 @@ class DynamicPool:
         return {"last_prepare_failure":self.last_prepare_failure,"last_recycle_failure":self.last_recycle_failure,"counts":dict(self.lifecycle_counts),"timings":{
             name:{k:round(v,3) if isinstance(v,float) else v for k,v in row.items()}
             for name,row in self.lifecycle_timings.items()}}
+    @property
+    def creating(self):
+        return bool(self.preparing)
+
     @property
     def spare(self):
         return self.spares[0] if self.spares else None
@@ -236,7 +242,8 @@ class DynamicPool:
                     except TimeoutError: pass
                     continue
                 now=self.clock()
-                protected=set(self.waiters)|set(self.protected_sessions())
+                pinned=set(self.pinned_sessions())
+                protected=set(self.waiters)|set(self.protected_sessions())|pinned
                 # Prefer resetting an existing owned page over creating a renderer.
                 # Reserve the slot before starting its independent maintenance task.
                 new_limit=self.maintenance_budget()
@@ -277,12 +284,26 @@ class DynamicPool:
                 # both acquisition and cleanup wait on each other until timeout.
                 # Active leases remain protected; recycle mode never uses TTL drop.
                 expired=next((s for s in sorted(self.last_used,key=self.last_used.get)
-                              if s not in self.leased and s not in self.retiring and now-self.last_used[s]>=self.idle_seconds),None)
+                              if s not in self.leased and s not in self.retiring and self.owners[s] not in pinned and now-self.last_used[s]>=self.idle_seconds),None)
                 reason="idle_ttl"
                 # A deferred/slow recycle is not a reason to destroy healthy
                 # capacity at ordinary pressure. Only critical memory may shrink.
                 if self.recycle_idle:
                     expired=None
+                if expired is not None and hasattr(self.browser,"idle_safe"):
+                    try:
+                        if not await self.browser.idle_safe(expired): expired=None
+                    except Exception:
+                        expired=None
+                stale_spare=next((x for x in self.spares if now-self.spare_born.get(x,now)>=self.idle_seconds),None)
+                rotate_spare=stale_spare is not None and hasattr(self.browser,"idle_safe")
+                if rotate_spare and len(self.spares)>self.warm_spares:
+                    try:
+                        if await self.browser.idle_safe(stale_spare):
+                            self.spares.remove(stale_spare)
+                            action=("drop",stale_spare)
+                    except Exception:
+                        pass
                 if expired is None and not self.recycle_idle and self.evict_idle_on_demand and self._oldest_new_waiter() is not None and not self.spares and not self.creating and len(self.owners)>=self.capacity:
                     expired=next((s for s in sorted(self.last_used,key=self.last_used.get)
                                   if s not in self.leased and s not in self.retiring
@@ -315,16 +336,24 @@ class DynamicPool:
                     (self.critical_since is not None and time.monotonic()-self.critical_since>=2))
                 if self.adaptive and reason=="pressure_owner" and not critical_sustained:
                     expired=None
-                if expired is not None:
+                if action is not None:
+                    pass
+                elif expired is not None:
                     self.lifecycle_counts["retire_"+reason]+=1
                     self.retiring.add(expired)
                     action=("drop",expired)
                 elif critical_sustained and self.pressure and self.spare is not None and (not self.recycle_idle or (not self.can_reuse() and len(self.browser.tabs)>self.warm_spares)):
                     self.lifecycle_counts["retire_pressure_spare"]+=1
                     action=("drop",self.spares.pop())
-                elif not self.pressure and (not self.adaptive or (not self.recycling and (not self.leased or len(self.spares)<self.warm_spares) and (self.cpu_ratio()<.78 or not self.spares))) and len(self.spares)+len(self.recycling)<self.desired_spares() and len(self.owners)+len(self.spares)<self.capacity and self._prepare_allowed() and time.monotonic()>=self.next_prepare_at:
-                    slot=self.next_slot; self.next_slot+=1; self.creating=True
-                    action=("create",slot)
+                elif (not self.pressure and len(self.preparing)<self.prepare_parallel
+                      and (not self.adaptive or (not self.recycling and (not self.leased or len(self.spares)<self.warm_spares)
+                           and (self.cpu_ratio()<.78 or not self.spares)))
+                      and len(self.spares)+len(self.preparing)+len(self.recycling)<min(self.capacity,self.desired_spares()+int(rotate_spare))
+                      and len(self.owners)+len(self.spares)+len(self.preparing)+int(self.checking is not None)<self.capacity
+                      and self._prepare_allowed() and time.monotonic()>=self.next_prepare_at):
+                    slot=self.next_slot; self.next_slot+=1
+                    self.preparing[slot]=asyncio.create_task(self._create_prepare(slot))
+                    continue
                 elif (self.can_reuse() and not self.waiters and self.spares
                       and (not self.adaptive or (not self.leased and not self.recycling))
                       and hasattr(self.browser,"check_spare")
@@ -339,66 +368,7 @@ class DynamicPool:
                     except TimeoutError: pass
                     continue
             kind,slot=action
-            if kind=="create":
-                created=False
-                lifecycle_started=time.monotonic()
-                before=self.resource_snapshot()
-                self.lifecycle_counts["prepare_started"]+=1
-                try:
-                    async with asyncio.timeout(self.create_timeout):
-                        started=time.monotonic()
-                        try:
-                            await self.browser.create(slot)
-                        finally:
-                            self._record_timing("create",started)
-                        created=True
-                        started=time.monotonic()
-                        try:
-                            await self.browser.prepare(slot)
-                        finally:
-                            self._record_timing("prepare",started)
-                except Exception as exc:
-                    self.prepare_failures+=1
-                    self.consecutive_prepare_failures+=1
-                    self.lifecycle_counts["prepare_failed"]+=1
-                    self.last_prepare_failure={"stage":"prepare" if created else "create",
-                                               "type":type(exc).__name__}
-                    logger.warning("Pool preparation failed: stage=%s type=%s",
-                                   self.last_prepare_failure["stage"],self.last_prepare_failure["type"])
-                    if not created:
-                        if isinstance(exc,CleanCreateFailure):
-                            self.lifecycle_counts["create_recovered"]+=1
-                            self.next_prepare_at=time.monotonic()+min(30,5*2**min(3,self.consecutive_prepare_failures-1))
-                        else:
-                            # Unknown creation outcome: fail closed.
-                            async with self.cv:
-                                self.closed=True
-                                self.cv.notify_all()
-                    else:
-                        await self._drop(slot)
-                        if not self.closed and isinstance(exc,TransientPrepareFailure):
-                            self.lifecycle_counts["prepare_recovered"]+=1
-                            self.next_prepare_at=time.monotonic()+min(30,5*2**min(3,self.consecutive_prepare_failures-1))
-                        elif self.fail_on_prepare:
-                            async with self.cv:
-                                self.closed=True
-                                self.cv.notify_all()
-                    await asyncio.sleep(.2)
-                else:
-                    async with self.cv:
-                        self._pressure()
-                        self.consecutive_prepare_failures=0
-                        self.next_prepare_at=0.0
-                        self.created+=1; self.spares.append(slot)
-                        self.spare_checked[slot]=time.monotonic()
-                        self.lifecycle_counts["prepare_succeeded"]+=1
-                        self.peak_tabs=max(self.peak_tabs,len(self.browser.tabs))
-                finally:
-                    async with self.cv:
-                        self._record_timing("create_prepare_cycle",lifecycle_started)
-                        self.profile_phase("create",slot,lifecycle_started,before)
-                        self.creating=False; self.cv.notify_all()
-            elif kind=="check":
+            if kind=="check":
                 try:
                     async with asyncio.timeout(6):
                         await self.browser.check_spare(slot)
@@ -419,8 +389,76 @@ class DynamicPool:
                     if slot in self.retiring:
                         self.retiring.discard(slot); self.owners.pop(slot,None); self.last_used.pop(slot,None)
                     self.cv.notify_all()
+    async def _create_prepare(self,slot):
+        created=False
+        lifecycle_started=time.monotonic()
+        before=self.resource_snapshot()
+        self.lifecycle_counts["prepare_started"]+=1
+        logger.info("WARMUP_PHASE worker=%s stage=create_started",slot)
+        try:
+            async with asyncio.timeout(self.create_timeout):
+                started=time.monotonic()
+                try:
+                    await self.browser.create(slot)
+                finally:
+                    self._record_timing("create",started)
+                    logger.info("WARMUP_PHASE worker=%s stage=create elapsed_ms=%.3f",slot,(time.monotonic()-started)*1000)
+                created=True
+                started=time.monotonic()
+                try:
+                    await self.browser.prepare(slot)
+                finally:
+                    self._record_timing("prepare",started)
+                    logger.info("WARMUP_PHASE worker=%s stage=prepare elapsed_ms=%.3f",slot,(time.monotonic()-started)*1000)
+        except Exception as exc:
+            self.prepare_failures+=1
+            self.consecutive_prepare_failures+=1
+            self.lifecycle_counts["prepare_failed"]+=1
+            self.last_prepare_failure={"stage":"prepare" if created else "create",
+                                       "type":type(exc).__name__}
+            logger.warning("Pool preparation failed: stage=%s type=%s",
+                           self.last_prepare_failure["stage"],self.last_prepare_failure["type"])
+            if not created:
+                if isinstance(exc,CleanCreateFailure):
+                    self.lifecycle_counts["create_recovered"]+=1
+                    self.next_prepare_at=time.monotonic()+min(30,5*2**min(3,self.consecutive_prepare_failures-1))
+                else:
+                    # Unknown creation outcome: fail closed.
+                    async with self.cv:
+                        self.closed=True
+                        self.cv.notify_all()
+            else:
+                await self._drop(slot)
+                if not self.closed and isinstance(exc,TransientPrepareFailure):
+                    self.lifecycle_counts["prepare_recovered"]+=1
+                    self.next_prepare_at=time.monotonic()+min(30,5*2**min(3,self.consecutive_prepare_failures-1))
+                elif self.fail_on_prepare:
+                    async with self.cv:
+                        self.closed=True
+                        self.cv.notify_all()
+            await asyncio.sleep(.2)
+        else:
+            async with self.cv:
+                self._pressure()
+                if time.monotonic()>=self.next_prepare_at:
+                    self.consecutive_prepare_failures=0
+                    self.next_prepare_at=0.0
+                self.created+=1
+                if not self.closed: self.spares.append(slot)
+                self.spare_born[slot]=self.clock()
+                self.spare_checked[slot]=time.monotonic()
+                self.lifecycle_counts["prepare_succeeded"]+=1
+                self.peak_tabs=max(self.peak_tabs,len(self.browser.tabs))
+        finally:
+            async with self.cv:
+                self._record_timing("create_prepare_cycle",lifecycle_started)
+                self.profile_phase("create",slot,lifecycle_started,before)
+                self.preparing.pop(slot,None); self.cv.notify_all()
+                logger.info("WARMUP_PHASE worker=%s stage=cycle elapsed_ms=%.3f",slot,(time.monotonic()-lifecycle_started)*1000)
+
     async def _drop(self,slot):
         started=time.monotonic()
+        self.spare_born.pop(slot,None)
         self.spare_checked.pop(slot,None)
         self.slot_profiles.pop(slot,None)
         self.recycle_deferred_until.pop(slot,None)
@@ -452,7 +490,7 @@ class DynamicPool:
                         match=next((s for s,o in self.owners.items() if o==session),None)
                         if match is not None:
                             if match not in self.leased and match not in self.retiring and match not in self.quarantined:
-                                if (not self.recycle_idle or self.can_reuse()) and (self.recycle_idle or self.clock()-self.last_used[match]<self.idle_seconds):
+                                if (not self.recycle_idle or self.can_reuse()) and (self.recycle_idle or self.clock()-self.last_used[match]<self.idle_seconds or session in self.pinned_sessions()):
                                     self.leased.add(match); self.peak_leased=max(self.peak_leased,len(self.leased)); self.hits+=1; self.last_activity=time.monotonic(); self._record_timing("acquire_affinity",started); return match
                                 self.cv.notify_all()
                         elif (self.can_reuse() and self.spare is not None
@@ -515,5 +553,6 @@ class DynamicPool:
             if self.leased: raise RuntimeError("active leases")
             self.closed=True; self.cv.notify_all()
         if self.worker: await self.worker
+        if self.preparing: await asyncio.gather(*list(self.preparing.values()),return_exceptions=True)
         if self.recycling: await asyncio.gather(*list(self.recycling.values()),return_exceptions=True)
         for slot in list(self.browser.tabs): await self._drop(slot)

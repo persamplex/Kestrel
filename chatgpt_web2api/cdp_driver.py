@@ -191,6 +191,13 @@ class AuthExpiredError(RuntimeError):
         super().__init__(message)
 
 
+class CloudflareChallengeError(AuthExpiredError):
+    code = "cloudflare_challenge"
+
+    def __init__(self):
+        super().__init__("Cloudflare verification is required; complete it manually in the browser")
+
+
 class GenerationStuckError(RuntimeError):
     """Raised when a generation stalls — no DOM progress within the stall window.
 
@@ -405,6 +412,8 @@ class CDPDriver:
         # ws.recv() consumer and resolves all pending command futures; heavy
         # work must be scheduled via loop.create_task. See CDPTransport._reader_loop.
         self._cdp_event_handlers: dict[str, callable] = {}
+        from .console_diagnostics import ConsoleDiagnostics
+        self._console_diagnostics=ConsoleDiagnostics(self)
         # A2: identity listener (network-event-driven UUID capture). Owned by
         # the driver (Layer 2), attached on connect/reconnect. Lazy-imported
         # at attach time to avoid a module-load circular dependency.
@@ -611,15 +620,22 @@ class CDPDriver:
         # registers its Network.requestWillBeSent handler on the dispatch
         # table (Step 1) and enables the Network domain for POST-body capture.
         await self._attach_identity_listener()
+        if self.has_owned_target:
+            await self._console_diagnostics.attach()
         # Wait for the freshly-grabbed tab to actually be on chatgpt.com before
         # fetching the token — see _wait_for_chatgpt_ready. Without this the
         # fetch races the page load and returns an empty accessToken, killing
         # the MCP process on startup. Best-effort: a False return falls through
         # to _refresh_token, which has its own retry loop as a safety net.
-        await self._wait_for_chatgpt_ready()
+        phase=time.monotonic()
         if self._owned_ui_prepare is not None:
             await self._owned_ui_prepare(self)
+        else:
+            await self._wait_for_chatgpt_ready()
+        logger.info("BROWSER_PHASE target=%s stage=composer_ready elapsed_ms=%.3f",self._target_id,(time.monotonic()-phase)*1000)
+        phase=time.monotonic()
         await self._refresh_token()
+        logger.info("BROWSER_PHASE target=%s stage=auth_ready elapsed_ms=%.3f",self._target_id,(time.monotonic()-phase)*1000)
         # Establish the send-readiness invariant before connect() returns: a
         # connected driver must be able to type a message. connect() may have
         # attached to a chatgpt.com/ home/landing tab (or adopted an arbitrary
@@ -825,6 +841,8 @@ class CDPDriver:
                 logger.info("CDP reconnected on attempt %d", attempt)
                 # A2: re-attach the identity listener on the new websocket.
                 await self._attach_identity_listener()
+                if self.has_owned_target:
+                    await self._console_diagnostics.attach()
                 # Success: clear CDP failure history and recover a half-open
                 # breaker. Only after refresh_token succeeds — a reconnect that
                 # reopens the socket but can't auth isn't a clean recovery.
@@ -1320,6 +1338,7 @@ class CDPDriver:
                 "(performance.timeOrigin!==" + json.dumps(old_document) + " && !!(" + candidate + ")())"
             )
             if not await wait_dom(self, ready_or_draft, timeout=30, **({"coalesce":True} if maintenance else {})):
+                await self._raise_page_blocker()
                 raise RuntimeError("Timed out waiting for a fresh chat composer")
             if await self._js_strict("(" + predicate + ")()", timeout=3) is not True:
                 if not await recover_plain_draft(self, temporary,identity_check=getattr(getattr(self,"_foreground_lease",None),"assert_identity",None)):
@@ -1327,6 +1346,7 @@ class CDPDriver:
                 if await self._js_strict("(" + predicate + ")()", timeout=3) is not True:
                     raise RuntimeError("Fresh composer did not verify after draft recovery")
         elif not await wait_dom(self, predicate, timeout=30, **({"coalesce":True} if maintenance else {})):
+            await self._raise_page_blocker()
             raise RuntimeError("Timed out waiting for a fresh chat composer")
         if temporary and not await self.on_temporary_page():
             raise RuntimeError("Temporary chat URL could not be confirmed")
@@ -1413,7 +1433,7 @@ class CDPDriver:
             if "error" in nav or nav.get("result", {}).get("errorText"):
                 raise RuntimeError("Browser navigation failed")
             probe = self._conversation_readiness_probe(conversation_id, old_document)
-        required = ("route","document_ready","document_changed","editor_present","editor_editable",
+        required = ("route","document_changed","editor_present","editor_editable",
                     "editor_empty","history_visible","idle","signed_in","no_challenge")
         predicate = "()=>{const s=(" + probe + ")();return " + "&&".join("s."+k+"===true" for k in required) + ";}"
         if not (reuse and all(state.get(k) is True for k in required)):
@@ -1421,6 +1441,7 @@ class CDPDriver:
                 state = await self._js_strict("(" + probe + ")()", timeout=3)
                 failed = [k for k in required if not isinstance(state,dict) or state.get(k) is not True]
                 logger.warning("Conversation readiness failed: %s", ",".join(failed) or "unstable")
+                await self._raise_page_blocker()
                 raise RuntimeError("Conversation readiness failed: " + (", ".join(failed) or "unstable"))
         if not self._is_url_at_conversation(await self._js_strict("location.href"), conversation_id):
             raise RuntimeError("Requested conversation displaced")
@@ -1704,6 +1725,16 @@ class CDPDriver:
                 conversation_id_at_capture=conv_id,
             )
 
+    async def _raise_page_blocker(self):
+        """Read-only diagnostic; never solve a challenge or mutate the chat."""
+        from .rest_owned_pool import AccountGuard
+        flags=await self._js_strict(AccountGuard.readiness_expression(),timeout=3)
+        if isinstance(flags,dict):
+            if flags.get("challenge") is True:
+                raise CloudflareChallengeError()
+            if flags.get("login") is True:
+                raise AuthExpiredError()
+
     async def send_and_stream(
         self,
         text: str,
@@ -1713,65 +1744,30 @@ class CDPDriver:
         model: str | None = None,
         buffered: bool = False,
     ) -> AsyncIterator[StreamChunk]:
-        """Send a message and yield streaming response chunks.
-
-        A2 turn-correlation sequence (peer-reviewed, conv ``6a482cfd``):
-        1. Read assistant-count baseline (A1 fail-closed).
-        2. Health-check the identity listener; re-enable if stale.
-        3. Arm a per-send capture scope (IdentityListener).
-        4. Build a pre-send fallback anchor (existing/degraded/fresh — NO
-           captured UUID yet; the UUID only exists in the POST that
-           click_send generates).
-        5. type_message + click_send.
-        6. Wait for the IdentityListener to capture the UUID (short timeout).
-        7. Anchor = fallback.with_captured_id(uuid) if captured else fallback.
-        8. stream_until_complete(turn_anchor=anchor) + anchored reconciliation.
-        9. ALWAYS: scope.close() in finally (clears capture state on every
-           terminal path — success, timeout, exception, cancellation).
-        """
-        from .kestrel import mark
-        from .stage_deadline import stage_deadline
-        mark("send_start")
+        """Submit once and consume only the correlated original network stream."""
+        from .kestrel import mark, audit_event, measure_phase, mark_label, active_trace
         from .identity_listener import hash_sent_text
-        from .turn_anchor import TurnReconciliationError
-
-        # PR4 belt-and-suspenders: refuse to mutate the DOM in parallel mode.
+        from .network_reply import NetworkReplyError
+        from .console_helpers import send_report
+        mark("send_start")
         self._assert_owned_tab_required()
-        # A1: count existing assistants BEFORE sending (fail-closed baseline).
-        from .turn_dom import BASELINE
-        # Capture route, turn keys and both counts in one atomic read.
-        combined = "JSON.stringify({...JSON.parse("+BASELINE+"), assistantCount:document.querySelectorAll('[data-message-author-role=assistant]').length,userCount:document.querySelectorAll('[data-message-author-role=user]').length,heapBytes:performance.memory?.usedJSHeapSize??null})"
-        dom_baseline = json.loads(await self._js_strict(combined))
-        logger.info("Baseline captured: %d keyed turns", len(dom_baseline["keys"]))
-        heap=dom_baseline.pop("heapBytes",None)
-        if type(heap) in (int,float) and 0<=heap<2**53:
-            self._renderer_heap_estimate=int(heap)
-        initial_count = dom_baseline.pop("assistantCount", None)
-        user_count = dom_baseline.pop("userCount", None)
-        if type(initial_count) is int and initial_count >= 0 and type(user_count) is int and user_count >= 0:
-            self._pre_send_user_count = user_count
-        else:
-            initial_count = await self._read_assistant_count_baseline()
-
-        mark("baseline_end")
-        # A2 Step 2: identity-listener health check.
-        capture_scope = None
-        if self._identity_listener is not None:
-            await self._identity_listener.reenable_if_stale()
-
+        capture_scope=None
+        helper_task=None
+        helper_outcome=None
+        helper_report={}
+        trace=active_trace.get()
+        request_id=trace["id"] if trace else None
+        if self._identity_listener is None or not await self._identity_listener.reenable_if_stale():
+            raise NetworkReplyError("network_listener_unavailable")
         mark("listener_check_end")
-        # A2 Step 3+4: arm capture scope + build fallback anchor.
-        # The fallback anchor captures pre-send state (backend node-ids/times
-        # or wall-clock) for dual-anchor correlation if UUID capture fails.
-        fallback_anchor = await self._capture_pre_send_fallback_anchor(text)
-        mark("anchor_end")
         try:
-            async with stage_deadline("composer_input",10):
-                submitted_text = await self.type_message(text)
+            from .dom_wait import wait_dom
+            helper_ready = """typeof window.sendMessage==='function' && (typeof window.CGPT?.status!=='function' || window.CGPT.status()?.busy!==true) && (typeof window.isSendBusy!=='function' || !window.isSendBusy()) && [...document.querySelectorAll('[contenteditable=true][role=textbox],textarea#prompt-textarea,input[placeholder="Ask ChatGPT"],textarea[placeholder="Ask ChatGPT"]')].some(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&getComputedStyle(e).visibility==='visible'&&!e.matches(':disabled,[readonly],[aria-disabled=true]')&&!e.closest('[inert]')})"""
+            if not await wait_dom(self,"()=>("+helper_ready+")",timeout=10):
+                await self._raise_page_blocker()
+                logger.warning("SEND_HELPER request_id=%s target=%s status=helper_not_ready",request_id,self._target_id)
+                raise NetworkReplyError("send_helper_unavailable_or_busy")
             mark("composer_input_end")
-            if submitted_text is not None and submitted_text != text:
-                text = submitted_text
-                fallback_anchor = replace(fallback_anchor, sent_text=text)
             if self._identity_listener is not None and self._identity_listener.is_alive():
                 capture_scope = self._identity_listener.arm_capture_scope(
                     expected_text_hash=hash_sent_text(text),
@@ -1779,6 +1775,8 @@ class CDPDriver:
                     conversation_id=self._current_conv_id,
                     target_id=self._target_id,
                 )
+            if capture_scope is None:
+                raise NetworkReplyError("network_listener_unavailable")
             mark("guard_start")
             foreground = self._foreground_lease
             if foreground is not None:
@@ -1786,162 +1784,137 @@ class CDPDriver:
             elif self._submission_guard is not None:
                 await self._submission_guard(self)
             mark("guard_end")
-            async with stage_deadline("send_dispatch",15):
-                await self.click_send()
+            self._console_diagnostics.begin(text)
+            helper_started=time.monotonic()
+            helper_timeout_ms=300000 if len(text)>16000 else 15000
+            effective_timeout=timeout if timeout is not None else (budgets.hard_timeout_seconds if budgets else 120)
+            helper_timeout_ms=min(helper_timeout_ms,max(1000,int(effective_timeout*1000)))
+            # V8 uses timeout (not timeoutMs). Keep its draft protection and
+            # internal insertion fallback; never call the helper a second time.
+            expression="""(async()=>{if(location.origin!=='https://chatgpt.com'||!(%s))return {status:'helper_not_ready',success:false,code:'HELPER_NOT_READY',sent:false};const r=await window.sendMessage(%s,{timeout:%d,replaceDraft:false,send:true});return {status:r?.status,code:r?.code,stage:r?.stage,success:r?.success,sent:r?.sent,verified:r?.verified,method:r?.method,version:r?.version,mutationMs:r?.mutationMs,insertMs:r?.insertMs,clickMs:r?.clickMs,elapsedMs:r?.elapsedMs,characters:r?.characters};})()"""%(helper_ready,json.dumps(text,ensure_ascii=True),helper_timeout_ms)
+            original_socket=self._ws
+            deadline=helper_started+effective_timeout
+
+            async def submit_once():
+                # No reconnect/replay: a transport failure cannot prove that
+                # the browser did not submit. The scoped SSE remains authoritative.
+                nonlocal helper_outcome,helper_report
+                try:
+                    reply=await self._cdp("Runtime.evaluate",{"expression":expression,"awaitPromise":True,
+                        "returnByValue":True,"timeout":helper_timeout_ms+9000},
+                        timeout=helper_timeout_ms/1000+10,_retry=False)
+                    if "error" in reply or reply.get("result",{}).get("exceptionDetails"):
+                        status="cdp_error" if "error" in reply else "javascript_exception"
+                        helper_report={"status":status,"helper_code":status.upper()}
+                    else:
+                        value=reply.get("result",{}).get("result",{}).get("value")
+                        helper_report=send_report(value)
+                        status=helper_report["status"]
+                except asyncio.CancelledError:
+                    logger.warning("SEND_HELPER request_id=%s target=%s status=cancelled",request_id,capture_scope.target_id)
+                    raise
+                except TimeoutError:
+                    status="submission_timeout"
+                    helper_report={"status":status,"helper_code":"TIMEOUT"}
+                except Exception:
+                    status="transport_error"
+                    helper_report={"status":status,"helper_code":"TRANSPORT_ERROR"}
+                helper_outcome=status
+                elapsed=round((time.monotonic()-helper_started)*1000,3)
+                (logger.info if status=="submission_indicated" and helper_report.get("success") is True else logger.warning)(
+                    "SEND_HELPER request_id=%s target=%s network_request_id=%s elapsed_ms=%.3f %s",
+                    request_id,capture_scope.target_id,capture_scope.observed_request_id,elapsed,
+                    json.dumps(helper_report,separators=(",",":")))
+                audit_event("send_helper",elapsed_ms=elapsed,**helper_report)
+                return status
+
+            # Arm the listener before starting the only possible submission.
+            # Never gate verified SSE delivery on the JavaScript Promise.
+            mark("send_attempt")
+            helper_task=asyncio.create_task(submit_once())
+            # The task may outlive this generator. It can only await the one
+            # already-issued CDP command and log its result; no further UI work.
+            pending=getattr(self,"_pending_send_helpers",None)
+            if pending is None:
+                pending=self._pending_send_helpers=set()
+            pending.add(helper_task)
+            helper_task.add_done_callback(pending.discard)
+
+            mark("observer_start")
+            identity_timeout=min(effective_timeout,helper_timeout_ms/1000+5)
+            with measure_phase("identity_wait_ms"):
+                captured_uuid=await self._identity_listener.wait_for_captured_uuid(timeout=identity_timeout)
+            if capture_scope.observed_status==401:
+                raise AuthExpiredError()
+            if capture_scope.observed_status==429:
+                raise RateLimitError("Upstream rate limited")
+            if capture_scope.observed_status==403:
+                await self._raise_page_blocker()
+                raise NetworkReplyError("upstream_forbidden",capture_scope.observed_request_id)
+            if not captured_uuid:
+                if not self.is_connected:
+                    raise CDPReconnectError("Browser disconnected during submission")
+                reason=capture_scope.network.failed or capture_scope.capture_reason or "unknown"
+                if reason in ("processing","no_send_post") and helper_outcome:
+                    reason="send_helper_"+helper_outcome
+                failure=NetworkReplyError("message_identity_unverified:"+reason,
+                    capture_scope.observed_request_id)
+                failure.helper_report=helper_report
+                raise failure
             mark("submitted")
+            mark_label("ack_source","identity")
+            mark("acknowledged")
             if foreground is not None:
                 foreground.release()
-
-            # A2 Step 6: wait for the IdentityListener to capture the UUID.
-            async with stage_deadline("send_confirmation",15):
-                captured_uuid = None
-                from .kestrel import measure_phase, mark_label
-                if capture_scope is not None:
-                    with measure_phase("identity_wait_ms"):
-                        captured_uuid = await self._identity_listener.wait_for_captured_uuid(timeout=5.0)
-                if captured_uuid:
-                    mark_label("ack_source", "identity")
-
-                # A dispatched click is not an acknowledgment. A matching POST
-                # identity, observed DOM transition, or independently anchored
-                # new turn must confirm the send; unknown outcomes never replay.
-                acknowledged = None
-                if not captured_uuid:
-                    try:
-                        with measure_phase("dom_ack_wait_ms"):
-                            acknowledged = await self._verify_send_acknowledged()
-                        if acknowledged is True:
-                            mark_label("ack_source", "dom")
-                        else:
-                            from .turn_dom import probe
-                            with measure_phase("anchor_ack_probe_ms"):
-                                latest=json.loads(await self._js_strict(probe(dom_baseline,text,None),timeout=3))
-                            acknowledged=bool(latest.get("key")) and not latest.get("error")
-                            if acknowledged:
-                                mark_label("ack_source", "anchored_turn")
-                    except Exception as ack_err:
-                        logger.debug("Send acknowledgment probe failed: %s",type(ack_err).__name__)
-                        acknowledged=False
-                    if acknowledged is not True:
-                        raise SendReadinessError("Send outcome unconfirmed; stopped without resubmitting.")
-
-            if captured_uuid or acknowledged is True:
-                if self._breakers:
-                    self._breakers.record_success(BreakerKind.COMPOSER_SEND_READINESS)
-                logger.info("Send acknowledged")
-                mark("acknowledged")
-
-            # A2 Step 7: build the final anchor (fallback + captured UUID).
-            turn_anchor = fallback_anchor.with_captured_id(captured_uuid)
-
-            # A2 Step 8: stream + completion with the anchored turn.
-            # P1: pass budgets + model for the model-aware two-state phase-2
-            # machine. When None (no config available), the detector uses the
-            # legacy single PHASE_STALL_SECONDS behavior.
-            mark("observer_start")
-            async for chunk in self._completion.stream_until_complete(
-                initial_count=initial_count,
-                dom_baseline=dom_baseline,
-                prompt=text,
-                timeout=timeout,
-                turn_anchor=turn_anchor,
-                budgets=budgets,
-                model=model,
-                **({"buffered":True} if buffered else {}),
-            ):
-                yield chunk
-
+            if self._breakers:
+                self._breakers.record_success(BreakerKind.COMPOSER_SEND_READINESS)
+            network_wait_started=time.monotonic()
+            n=capture_scope.network
+            result=await n.wait(captured_uuid,timeout=max(0,deadline-time.monotonic()),
+                                idle=60 if model and "thinking" in model else 30)
+            if capture_scope.observed_status==401:
+                raise AuthExpiredError()
+            if capture_scope.observed_status==429:
+                raise RateLimitError("Upstream rate limited")
+            if capture_scope.observed_status==403:
+                await self._raise_page_blocker()
+                raise NetworkReplyError("upstream_forbidden",capture_scope.observed_request_id)
+            if not self.is_connected or self._ws is not original_socket:
+                raise NetworkReplyError("browser_disconnected",capture_scope.observed_request_id,n.conversation_id)
+            if (not result or self._target_id!=capture_scope.target_id or self._ws is not original_socket
+                    or capture_scope.send_posts!=1 or not capture_scope.observed_request_id):
+                reason=n.failed or "network_identity_unverified"
+                raise NetworkReplyError(reason,capture_scope.observed_request_id,n.conversation_id)
+            cid,answer=result
+            self._current_conv_id=cid
+            mark("first_content")
+            mark("last_content",replace=True)
             mark("observer_end")
-            if self._completion.completed_path is not None:
-                path = self._completion.completed_path
-                if "/c/" in path:
-                    self._current_conv_id = path.split("/c/", 1)[1].split("/")[0]
-                yield StreamChunk(delta="", finish_reason="stop",
-                                  final_text=self._completion.last_dom_text if buffered else None)
-                return
-
-            final_text=None
-            async with stage_deadline("finalization",30):
-                # Wait for URL to become /c/{id}
-                conv_id = ""
-                for _ in range(30):
-                    try:
-                        url = await self._js_strict("window.location.href")
-                    except CDPJSError:
-                        await asyncio.sleep(0.5)
-                        continue
-                    if "/c/" in url:
-                        conv_id = url.split("/c/")[1].split("/")[0].split("?")[0]
-                        break
-                    await asyncio.sleep(0.5)
-
-                if conv_id:
-                    logger.info("Conversation: %s", conv_id)
-                    self._current_conv_id = conv_id
-                    last_dom_text = self._completion.last_dom_text
-                    had_non_text_content = self._completion.had_non_text_content
-                    # A2: anchored final-text reconciliation. The selector resolves
-                    # the terminal assistant text for THIS turn (by captured UUID
-                    # or dual-anchor fallback); stale text from a prior turn is
-                    # never accepted.
-                    last_status = "not_ready"
-                    last_diagnostic = {}
-                    for _ in range(60):
-                        result = await self._fetch_text_for_turn(conv_id, turn_anchor)
-                        last_status = result.status
-                        last_diagnostic = result.diagnostic or {}
-                        if result.status == "matched" and result.text:
-                            if buffered:final_text=result.text
-                            if len(result.text) > len(last_dom_text):
-                                yield StreamChunk(delta=result.text[len(last_dom_text):])
-                                last_dom_text = result.text
-                            break
-                        if result.status == "non_text":
-                            # P2.5 RCA fix: non_text is NOT terminal here. The backend
-                            # propagates intermediary nodes (reasoning_recap, thoughts,
-                            # model_editable_context) BEFORE the final text node.
-                            # Treating non_text as terminal caused an intermittent
-                            # race: the reconciliation saw the intermediaries,
-                            # concluded "non-text", and yielded the placeholder even
-                            # though the text node would appear within seconds.
-                            # Now: keep polling (like not_ready) — the text node may
-                            # still be propagating. Only after the loop exhausts do we
-                            # yield the placeholder.
-                            pass
-                        if result.status in ("ambiguous", "degraded_not_fresh", "fetch_failed"):
-                            # Keep polling — these may resolve as the backend settles.
-                            pass
-                        # not_ready → keep polling.
-                        await asyncio.sleep(0.5)
-                    else:
-                        # Loop exhausted without a text match.
-                        # If the last status was non_text (genuinely non-text
-                        # response after full polling), fall through to the
-                        # placeholder below. Otherwise raise a typed error.
-                        if last_status != "non_text":
-                            raise TurnReconciliationError(
-                                conversation_id=conv_id,
-                                anchor_mode=turn_anchor.mode,
-                                last_status=last_status,
-                                diagnostic={
-                                    "captured_id": turn_anchor.captured_user_message_id,
-                                    "had_non_text_content": had_non_text_content,
-                                    "last_fetch_diagnostic": last_diagnostic,
-                                },
-                            )
-                    # Non-text placeholder (unchanged from pre-A2).
-                    if not last_dom_text and had_non_text_content:
-                        placeholder = (
-                            "[Non-text response generated (image/tool-use/etc.) — "
-                            "use get_conversation to retrieve full content.]"
-                        )
-                        yield StreamChunk(delta=placeholder)
+            if trace is not None:
+                trace["sse_done_wall_ns"]=n.done_wall_ns
+                trace["sse_done_monotonic"]=n.done_at
+                trace["sse_network_request_id"]=capture_scope.observed_request_id
+            verified_at=time.time_ns()
+            audit_event("network_reply_complete",conversation_id=cid,network_request_id=capture_scope.observed_request_id,
+                        bytes=n.bytes,source="sse",sse_done_wall_ns=n.done_wall_ns,
+                        verified_wall_ns=verified_at,helper_status=helper_outcome or "pending")
+            logger.info("Network reply verified request_id=%s network_request_id=%s sse_done_wall_ns=%s verified_wall_ns=%s helper_status=%s bytes=%s target=%s",
+                        request_id,capture_scope.observed_request_id,n.done_wall_ns,verified_at,helper_outcome or "pending",n.bytes,self._target_id)
+            logger.info("NETWORK_PHASE target=%s stage=sse_done wait_ms=%.3f stream_ms=%s first_event_ms=%s",
+                        self._target_id,(time.monotonic()-network_wait_started)*1000,
+                        round((n.done_at-n.first_event_at)*1000,3) if n.done_at and n.first_event_at else None,
+                        round((n.first_event_at-helper_started)*1000,3) if n.first_event_at else None)
+            if not buffered: yield StreamChunk(delta=answer)
+            yield StreamChunk(delta="",finish_reason="stop",final_text=answer if buffered else None)
+        except NetworkReplyError as exc:
+            audit_event("network_reply_error",reason=exc.reason,network_request_id=exc.network_request_id,conversation_id=exc.conversation_id)
+            logger.warning("Network reply failed request_id=%s target=%s reason=%s network_request_id=%s helper_status=%s",
+                           request_id,self._target_id,exc.reason,exc.network_request_id,helper_outcome or "pending")
+            raise
         finally:
-            # A2 Step 9: ALWAYS clear the capture scope (failure-mode E).
+            self._console_diagnostics.end()
             if capture_scope is not None:
                 capture_scope.close()
-
-        yield StreamChunk(delta="", finish_reason="stop",final_text=final_text if buffered else None)
 
     async def _fetch_text_for_turn(self, conversation_id: str, anchor):
         """A2 anchored final-text fetch. Delegated to BackendClient.

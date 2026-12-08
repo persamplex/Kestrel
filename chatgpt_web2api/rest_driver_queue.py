@@ -34,11 +34,8 @@ class RestDriverQueue:
         headers = {"x-should-retry": "false"}
         if retry_after is not None:
             headers["Retry-After"] = str(retry_after)
-        return web.json_response(
-            {"error": {"code": code, "type": "rate_limit_exceeded" if status == 429
-                       else "server_error", "message": message}},
-            status=status, headers=headers,
-        )
+        from .api_errors import make_error
+        return make_error(status,code,message,headers=headers)
 
     def cooldown_response(self):
         remaining = self.remaining_cooldown()
