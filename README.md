@@ -4,6 +4,8 @@ Kestrel connects OpenAI-compatible clients to a signed-in ChatGPT browser sessio
 
 Use browser automation only where it is authorized. The integration depends on the ChatGPT web interface and is best suited to controlled workloads. For production inference, use a supported provider API.
 
+**Navigation:** [Quick start](#quick-start) · [API](#api-compatibility) · [Architecture](#architecture) · [Live streaming](#live-streaming) · [Troubleshooting](#troubleshooting) · [Development](#development)
+
 ## Quick start
 
 Docker is the only runtime requirement. The root [Dockerfile](Dockerfile) builds from Debian and installs its own dependencies. A fresh installation uses one image, one container, and one named volume.
@@ -139,7 +141,20 @@ sequenceDiagram
     K-->>C: Final text or another validated call
 ```
 
-SSE delivery is buffered until Kestrel has collected and validated the browser's completed reply. Activity and error handling during tool execution belong to the calling client. If the browser's submission state is uncertain, Kestrel avoids replaying the original turn.
+Eligible Chat Completions requests stream public text incrementally; tool calls remain buffered until final validation. See [Live streaming](#live-streaming). Activity and error handling during tool execution belong to the calling client. If the browser's submission state is uncertain, Kestrel avoids replaying the original turn.
+
+## Live streaming
+
+Eligible streaming Chat Completions requests use text response format and automatic or disabled tool choice. Structured formats, forced tools and Responses API requests remain outside this live projection path.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| KESTREL_LIVE_CONTENT | 1 | Enable incremental public content. |
+| KESTREL_LIVE_UNVALIDATED_JSON | 1 | Enable early JSON bridge content; set to 0 for validation-first delivery. |
+
+Early text is provisional and cannot be withdrawn. Tool arguments are never projected into content deltas; final tool validation remains mandatory. Upstream buffering can still prevent incremental delivery.
+
+See [Streaming operations](docs/live-streaming.md) for verification and rollback.
 
 ## Troubleshooting
 
