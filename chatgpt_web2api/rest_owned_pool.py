@@ -1364,7 +1364,15 @@ class RestOwnedPool:
                                 key.removeprefix("conversation:") if key.startswith("conversation:") else None,
                                 (active_trace.get() or {}).get("id")):
                             return self.error(503,"conversation_state_unavailable","Local conversation state could not be saved; no message was submitted")
-                    response = await worker._handle_chat(request)
+                    try:
+                        response = await worker._handle_chat(request)
+                    except asyncio.CancelledError:
+                        if scope is not None:
+                            trace_state=active_trace.get() or {}
+                            marks=trace_state.get("marks",{})
+                            uncertain="submitted" in marks or ("send_attempt" in marks and not trace_state.get("ui_rate_limit_no_send"))
+                            self.history.resolve_reservation(scope,body["messages"],retain=uncertain,uncertain_cid=trace_state.get("bridge_uncertain_conversation_id"))
+                        raise
                     if scope is not None and worker._successful_responses<=before:
                         trace_state=active_trace.get() or {}
                         marks=trace_state.get("marks",{})

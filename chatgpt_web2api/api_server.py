@@ -995,6 +995,7 @@ class APIServer:
         # before any output; Responses API retains its existing event model.
         live_enabled = (response is not None and not responses_api and
                         os.getenv("KESTREL_LIVE_CONTENT", "1") == "1" and
+                        (plain_text or os.getenv("KESTREL_LIVE_UNVALIDATED_JSON", "0") == "1") and
                         fmt["type"] == "text" and choice in (None,"auto","none"))
         projector = ContentStream(plain=plain_text) if live_enabled else None
         live_attempt = "initial"

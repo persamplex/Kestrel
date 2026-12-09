@@ -45,7 +45,7 @@ class Gateway:
                          sock_read=max(240,self.config.server.request_timeout+120)),auto_decompress=False)
         app=web.Application(client_max_size=10*1024*1024)
         app.router.add_route("*","/{path:.*}",self.handle)
-        self.runner=web.AppRunner(app,handler_cancellation=True)
+        self.runner=web.AppRunner(app,handler_cancellation=False)
         await self.runner.setup()
         await web.TCPSite(self.runner,host,port).start()
 
@@ -242,7 +242,11 @@ class Gateway:
                 out["Cache-Control"]="no-cache, no-transform"
                 out["X-Accel-Buffering"]="no"
                 stream=web.StreamResponse(status=upstream.status,headers=out)
-                await stream.prepare(request)
+                downstream_lost=False
+                try:
+                    await stream.prepare(request)
+                except ConnectionError:
+                    downstream_lost=True
                 content_frames=0
                 first_content_ns=last_content_ns=None
                 max_write_ms=0.0
@@ -274,8 +278,13 @@ class Gateway:
                                     response_completed=error.get("response_completed") is True and error.get("recovery_eligible") is True)
                             except (ValueError,TypeError,StopIteration): pass
                         start_ns=time.time_ns()
-                        await stream.write(frame)
-                        if is_content:
+                        if not downstream_lost:
+                            try:
+                                await stream.write(frame)
+                            except ConnectionError:
+                                downstream_lost=True
+                                logger.info("GATEWAY_DOWNSTREAM_LOST request_id=%s",upstream_id)
+                        if is_content and not downstream_lost:
                             content_frames+=1
                             if first_content_ns is None:first_content_ns=start_ns
                             last_content_ns=start_ns
@@ -289,7 +298,15 @@ class Gateway:
                         raise ValueError("SSE frame size limit")
                 if not terminal:
                     raise ConnectionError("SSE ended without terminal event")
-                await stream.write_eof()
+                if not downstream_lost:
+                    try:
+                        await stream.write_eof()
+                    except ConnectionError:
+                        downstream_lost=True
+                if downstream_lost:
+                    if key and key not in self.failed:
+                        self.remember_failed(key,upstream_id,"client_disconnected",None)
+                    return stream
                 logger.info("GATEWAY_SSE_COMPLETE request_id=%s content_frames=%s content_span_ms=%s max_write_ms=%.3f",
                             upstream_id,content_frames,
                             round((last_content_ns-first_content_ns)/1e6,3) if first_content_ns is not None else None,
