@@ -1593,15 +1593,11 @@ class CDPDriver:
         if parsed.scheme != "https" or parsed.netloc.lower() != "chatgpt.com":
             return False
         parts = [p for p in parsed.path.split("/") if p]
-        # Find the ("c", conversation_id) adjacent pair — the conversation
-        # route marker in both non-project (["c", "{id}"]) and project-scoped
-        # (["g", "{gizmo}", "c", "{id}"]) URL shapes. Using the adjacent pair
-        # (rather than just finding the first "c") avoids false-positives if
-        # a "c" segment appears earlier in a different context.
-        return any(
-            parts[i] == "c" and parts[i + 1] == conversation_id
-            for i in range(len(parts) - 1)
-        )
+        # Accept only actual conversation routes, not an arbitrary path
+        # that happens to contain the same pair of segments.
+        return (len(parts)==2 and parts[0]=="c" and parts[1].lower()==conversation_id.lower()
+                or len(parts)==4 and parts[0]=="g" and bool(parts[1])
+                and parts[2]=="c" and parts[3].lower()==conversation_id.lower())
 
     async def _is_live_conversation_url(self, conversation_id: str) -> bool:
         """Read ``location.href`` and check it is at *conversation_id*.
@@ -2224,7 +2220,8 @@ finally{clearInterval(poll);t.max_timer_lag_ms=Math.max(0,lag);mo.disconnect();w
             recovered=False
             if result is None and n.recovery_eligible(captured_uuid):
                 from .terminal_recovery import reconcile_terminal_public_snapshot
-                result=await reconcile_terminal_public_snapshot(self,n,capture_scope,captured_uuid,original_socket,deadline)
+                result=await reconcile_terminal_public_snapshot(self,n,capture_scope,captured_uuid,original_socket,deadline,
+                    allow_empty_terminal=bool(trace and trace.get("bridge_empty_terminal_allowed")))
                 recovered=result is not None
             if (not result or self._target_id!=capture_scope.target_id or self._ws is not original_socket
                     or capture_scope.send_posts!=1 or not capture_scope.observed_request_id):

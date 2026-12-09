@@ -114,7 +114,9 @@ class CaptureScope:
         self.network_task = None
         from .send_trace import SendTrace
         from .kestrel import active_trace
-        self.send_trace = SendTrace((active_trace.get() or {}).get('id'), send_sequence_id)
+        trace=active_trace.get() or {}
+        self.strict_plain_warning=bool(trace.get("bridge_plain_warning"))
+        self.send_trace = SendTrace(trace.get('id'), send_sequence_id)
 
     def _arm(self) -> None:
         """Resolve the wait future when a result lands or the scope closes."""
@@ -619,6 +621,11 @@ class IdentityListener:
                                         **post_diagnostics(scope.expected_raw_text,body_text))
             matched = bool(literal_match) if scope.literal_composer else hash_sent_text(body_text) == scope.expected_text_hash
             scope.send_trace.mark('hash_end')
+            if scope.strict_plain_warning and (body_text!=scope.expected_raw_text or parts!=[scope.expected_raw_text]):
+                scope.input_integrity_unverified=True
+                scope.capture_reason="input_guard_plain_warning_mismatch"
+                scope._resolve(CaptureResult(reason=scope.capture_reason,request_id=request_id))
+                return
             # InputGuard checks the original protocol without the editor's
             # Unicode/whitespace normalization. Do not repair or silently
             # reinterpret altered caller data.

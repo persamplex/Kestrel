@@ -98,7 +98,35 @@ PUBLIC_FINAL_JS=r"""
    return reject("non_text_terminal");
  const text=m.content.parts.join("\n");
  if(text.length>D.max_chars)return reject("terminal_size_limit");
- if(!text.trim())return reject("public_text_pending",{mid:m.id});
+ if(!text.trim()){
+   // EmptyTerminalGuard: an empty, completed current node can follow the
+   // actual answer. Never select siblings, earlier turns, incomplete nodes,
+   // or one of several nonempty finals. Require direct parent adjacency,
+   // observed identities and repeated stable empty-terminal snapshots.
+   const pending=()=>reject("public_text_pending",{mid:m.id});
+   if(!D.inspect_empty_terminal||!D.allow_current_terminal||
+      !Array.isArray(D.observed_mids)||!D.observed_mids.includes(m.id))
+     return pending();
+   const nonempty=[];
+   for(const node of publicNodes){
+     const x=node.m;
+     if(!D.observed_mids.includes(x.id)||
+        keys.filter(k=>map[k]?.message?.id===x.id).length!==1||
+        x.status!=="finished_successfully"||x.end_turn!==true||
+        x.content?.content_type!=="text"||!Array.isArray(x.content.parts)||
+        !x.content.parts.every(p=>typeof p==="string"))return pending();
+     const t=x.content.parts.join("\n");
+     if(t.length>D.max_chars)return pending();
+     if(t.trim())nonempty.push({mid:x.id,key:node.key,text:t});
+   }
+   if(nonempty.length!==1||map[key]?.parent!==nonempty[0].key)return pending();
+   const candidate=nonempty[0];
+   if(!D.allow_empty_terminal||D.mid!==m.id||
+      D.empty_candidate_mid!==candidate.mid)
+     return reject("public_text_pending",{mid:m.id,empty_candidate_mid:candidate.mid});
+   return JSON.stringify({status:"matched_empty_terminal",cid:D.cid,uid:D.uid,
+      mid:candidate.mid,empty_mid:m.id,text:candidate.text,prior_public_terminals:priorCount});
+ }
  return JSON.stringify({status:"matched",cid:D.cid,uid:D.uid,mid:m.id,text,prior_public_terminals:priorCount});
 })()
 """.strip()
@@ -114,13 +142,13 @@ STATUS=PENDING_STATUSES|frozenset(("route_mismatch","document_changed","fetch_fa
     "conversation_advanced","non_text_terminal","assistant_identity_unverified",
     "assistant_identity_mismatch","assistant_identity_not_observed","assistant_identity_ambiguous",
     "multiple_public_terminals","terminal_not_current",
-    "terminal_size_limit","public_status_failed","http_error","matched"))
+    "terminal_size_limit","public_status_failed","http_error","matched","matched_empty_terminal"))
 
 
-async def reconcile_terminal_public_snapshot(driver,network,scope,captured_id,original_socket,deadline):
+async def reconcile_terminal_public_snapshot(driver,network,scope,captured_id,original_socket,deadline,*,allow_empty_terminal=False):
     """Bounded same-document GETs after witnessed DONE, never another send."""
     from .network_reply import ID
-    from .json_bridge import strict_loads,MAX_REPLY
+    from .json_bridge import strict_loads,MAX_REPLY,reply_object
     from .cdp_driver import AuthExpiredError,RateLimitError
     from .navigation_watch import retry_seconds
     from .kestrel import audit_event
@@ -149,12 +177,17 @@ async def reconcile_terminal_public_snapshot(driver,network,scope,captured_id,or
     if len(observed_mids)>128 or any(not isinstance(x,str) or not x or len(x)>128 for x in observed_mids):
         return None
     allow_current_terminal=os.getenv("KESTREL_CURRENT_TERMINAL_SELECTION","1")=="1"
+    inspect_empty_terminal=(allow_empty_terminal and allow_current_terminal
+                            and os.getenv("KESTREL_EMPTY_TERMINAL_GUARD","1")=="1"
+                            and len(observed_mids)>=2)
+    empty_candidate_mid=None
+    empty_observations=0
     delays=RECONCILIATION_DELAYS if os.getenv("KESTREL_TERMINAL_SNAPSHOT_RECONCILIATION","1")=="1" else ()
     audit_event("terminal_recovery_started",reason=network.failed,
                 sse_error_kind=network.error_details.get("sse_error_kind"),
                 max_attempts=1+len(delays),budget_seconds=round(budget,3),
                 assistant_id_pinned=bool(pinned_mid),observed_public_ids=len(observed_mids),
-                current_terminal_selection=allow_current_terminal)
+                current_terminal_selection=allow_current_terminal,empty_terminal_guard=inspect_empty_terminal)
 
     def remaining():
         return min(stop_at,deadline)-time.monotonic()
@@ -189,9 +222,13 @@ async def reconcile_terminal_public_snapshot(driver,network,scope,captured_id,or
                 if not same():
                     status="identity_mismatch";return None
                 attempts+=1
+                allow_empty_now=(inspect_empty_terminal and index==len(delays)
+                                 and empty_observations>=2 and bool(pinned_mid))
                 raw=await driver._js_with_data_strict(PUBLIC_FINAL_JS,
                     {"cid":cid,"uid":captured_id,"mid":pinned_mid,"doc":doc,
                      "observed_mids":list(observed_mids),"allow_current_terminal":allow_current_terminal,
+                     "inspect_empty_terminal":inspect_empty_terminal,
+                     "allow_empty_terminal":allow_empty_now,"empty_candidate_mid":empty_candidate_mid,
                      "token":token,"max_chars":MAX_REPLY},timeout=remaining())
                 verified=await verify_page(doc)
                 if isinstance(verified,str):
@@ -221,19 +258,51 @@ async def reconcile_terminal_public_snapshot(driver,network,scope,captured_id,or
                                 or (observed_mids and mid not in observed_mids)):
                             status="assistant_identity_mismatch";return None
                         pinned_mid=mid
+                    candidate=obj.get("empty_candidate_mid")
+                    if (inspect_empty_terminal and status=="public_text_pending"
+                            and isinstance(candidate,str) and candidate in observed_mids and candidate!=mid):
+                        empty_observations=empty_observations+1 if candidate==empty_candidate_mid else 1
+                        empty_candidate_mid=candidate
+                    else:
+                        empty_observations=0
+                        empty_candidate_mid=None
                     continue
-                if status!="matched":return None
+                if status not in ("matched","matched_empty_terminal"):return None
+                empty_recovered=status=="matched_empty_terminal"
                 text=obj.get("text")
                 mid=obj.get("mid")
                 if (obj.get("cid")!=cid or obj.get("uid")!=captured_id
                         or not isinstance(mid,str) or not mid or len(mid)>128
-                        or (pinned_mid and mid!=pinned_mid)
+                        or (not empty_recovered and pinned_mid and mid!=pinned_mid)
                         or (observed_mids and mid not in observed_mids) or not isinstance(text,str)
                         or not text.strip() or len(text)>MAX_REPLY):
                     status="identity_mismatch";return None
                 prior=obj.get("prior_public_terminals",0)
                 if type(prior) is not int or not 0<=prior<=511 or (prior and not allow_current_terminal):
                     status="invalid_mapping";return None
+                if empty_recovered:
+                    if (not allow_empty_now or obj.get("empty_mid")!=pinned_mid
+                            or pinned_mid not in observed_mids or mid!=empty_candidate_mid
+                            or mid==pinned_mid or prior<1):
+                        status="identity_mismatch";return None
+                    # A previous prose message is not a replacement JSON
+                    # response. Do not repair, scan or concatenate fragments.
+                    # Full tool/schema and emitted-prefix checks remain in API.
+                    try:
+                        envelope=reply_object(text)
+                    except (ValueError,TypeError,RecursionError):
+                        status="empty_terminal_invalid_envelope";return None
+                    if (not isinstance(envelope,dict) or "content" not in envelope
+                            or "tool_calls" not in envelope or set(envelope)-{"content","tool_calls","refusal"}
+                            or not isinstance(envelope["tool_calls"],list)
+                            or (envelope["content"] is not None and not isinstance(envelope["content"],str))):
+                        status="empty_terminal_invalid_envelope";return None
+                    from .kestrel import active_trace
+                    trace=active_trace.get()
+                    if trace is not None:trace["bridge_empty_terminal_recovered"]=True
+                    audit_event("empty_terminal_guard",outcome="recovered",
+                                prior_public_terminals=prior,observed_public_ids=len(observed_mids),
+                                empty_observations=empty_observations)
                 audit_event("terminal_current_node_selected",prior_public_terminals=prior,
                             observed_public_ids=len(observed_mids),assistant_id_pinned=bool(pinned_mid))
                 return cid,text

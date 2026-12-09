@@ -22,26 +22,23 @@ CONTROL_HINT=(
     'This is an internal control reply, not a user-facing answer or a function call.'
 )
 TASK_HINT=(
-    "The request.messages array contains the actual caller task and inputs. "
-    "Answer that task now; the protocol and format instructions are not a separate user question. "
-    "Do not merely acknowledge readiness or ask for a new question when a task is already supplied."
+    "Answer the actual task in request.messages now, not the format instruction. "
+    "Do not announce readiness or request a new question."
 )
+
 RECOVERY_HINT=(
-    "This is a bridge recovery event for the original caller task, not a new task. "
-    "The previous answer was rejected and was not a valid API result. "
-    "Use the original task and evidence in this same conversation. "
-    "Do not answer the formatting instruction itself, announce readiness, or request a new question. "
-    "Return exactly one JSON object with content first and tool_calls. "
-    "Preserve actual evidence and refusals; do not claim new execution or repeat completed actions. "
-    "When a caller function is needed, propose its exact declared call; the caller will execute it. "
-    "Each tool call has id, type='function', and function with name and arguments (JSON object)."
+    "STOP. Your previous answer FAILED validation and was REJECTED. "
+    "Correct the same answer now. Do not discuss the error, apologize, greet, or ask for another task. "
+    "Preserve actual facts, refusals and authorized pending proposals; never replay completed actions. "
+    "Start with {; end with }. Put all normal text inside content. "
+    "Use the exact caller function proposals in tool_calls, not native substitutes."
 )
+
 CATALOG_REPLY_HINT=(
-    "This is the requested tool catalog for the existing caller task, not a new task. "
-    "Resume the original task using its evidence and these exact current schemas. "
-    "Return one JSON object with content first and tool_calls. "
-    "Do not merely acknowledge the catalog or request it again."
+    "The requested catalog is here. Resume the original task immediately. "
+    "No acknowledgement or repeated catalog request; emit the actual JSON result."
 )
+
 
 
 def catalog_control_enabled():
@@ -108,17 +105,18 @@ class BridgeTurnManager:
         payload["bridge_event"]="response_rejected_preserve_emitted_prefix"
         payload["emitted_content_prefix"]=emitted
         payload["instruction"]+=" "+PREFIX_REPAIR_HINT
+        payload["output_contract"]=payload.pop("output_contract")
         return payload
 
     def catalog(self):
-        from .json_bridge import (RESPONSE_CONTRACT,EXTERNAL_TOOL_CONTRACT,TOOL_ACTION_OUTPUT,
+        from .json_bridge import (RESPONSE_CONTRACT,OUTPUT_GATE,EXTERNAL_TOOL_CONTRACT,TOOL_ACTION_OUTPUT,
             batch_tool_calling_enabled,BATCH_TOOL_CALLING_CONTRACT,BATCH_TOOL_CALLING_OUTPUT,
             BATCH_TOOL_RESULT_CONTRACT,post_tool_turn,mcp_codemode_discovery_enabled,
             MCP_CODEMODE_DISCOVERY_CONTRACT,MCP_CODEMODE_DISCOVERY_OUTPUT)
         self.claim("tool_catalog")
-        instruction=CATALOG_REPLY_HINT+" "+EXTERNAL_TOOL_CONTRACT+(
+        instruction=OUTPUT_GATE+" "+CATALOG_REPLY_HINT+" "+EXTERNAL_TOOL_CONTRACT+(
             " Here are the requested complete current caller schemas. Do not request the catalog again.")
-        contract=RESPONSE_CONTRACT+" "+TOOL_ACTION_OUTPUT
+        contract=OUTPUT_GATE+" "+RESPONSE_CONTRACT+" "+TOOL_ACTION_OUTPUT
         if batch_tool_calling_enabled(self.body):
             instruction+=" "+BATCH_TOOL_CALLING_CONTRACT
             contract+=" "+BATCH_TOOL_CALLING_OUTPUT

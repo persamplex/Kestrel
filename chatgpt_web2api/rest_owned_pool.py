@@ -27,6 +27,55 @@ from .rest_driver_queue import RestDriverQueue
 logger = logging.getLogger(__name__)
 
 
+async def wait_completed_ui(driver, *, target, socket, cid, route, document,
+                            predicate, guard, purpose, timeout=10):
+    """Read-only bounded settling after a verified completed model turn.
+
+    Never navigate, modify a draft, click, or retry a transport operation.
+    Pin the same owned page, socket, route and document for every probe.
+    """
+    from .kestrel import audit_event
+    started=time.monotonic()
+    probes=0
+    reason="composer_not_idle"
+    def identity():
+        return (driver.has_owned_target and driver.is_connected
+                and driver.target_id==target and driver._ws is socket
+                and driver._current_conv_id==cid)
+    async def verify():
+        if not identity():return False
+        href=await driver._js_strict("location.href",timeout=3)
+        doc=await driver._js_strict("performance.timeOrigin",timeout=3)
+        return identity() and href==route and doc==document
+    try:
+        async with asyncio.timeout(timeout):
+            while True:
+                guard.check()
+                if not await verify():
+                    reason="identity_changed"
+                    break
+                probes+=1
+                ready=await driver._js_strict(predicate,timeout=3)
+                if ready is True:
+                    if not await verify():
+                        reason="identity_changed"
+                        break
+                    guard.check()
+                    reason="ready"
+                    break
+                if probes==1:
+                    audit_event("completed_ui_settling",purpose=purpose)
+                await asyncio.sleep(.2)
+    except TimeoutError:
+        # A local polling deadline may expire between CDP calls. In every
+        # case we have no current readiness proof, so fail closed.
+        pass
+    finally:
+        audit_event("completed_ui_settle",purpose=purpose,outcome=reason,
+                    probes=probes,elapsed_ms=round((time.monotonic()-started)*1000,3))
+    return reason
+
+
 class AccountGuard:
     def __init__(self, breakers):
         self.breakers = breakers
@@ -1230,9 +1279,18 @@ class RestOwnedPool:
                     match = ((completed_retry[0],len(body["messages"])) if completed_retry
                              else self.history.match(scope, body["messages"]))
                     if match and key.startswith("conversation:") and key != "conversation:" + match[0]:
-                        match = None
+                        from .api_errors import make_error
+                        return make_error(409,"conversation_identity_conflict",
+                            "Explicit conversation_id conflicts with verified history; no message was sent.",
+                            submitted=False,stage="conversation_history",conversation_id=match[0])
                     if match:
                         key = "conversation:" + match[0]
+                    elif (os.getenv("KESTREL_STRICT_CONTINUATION","1")=="1" and
+                          self.history.unresolved_continuation(scope,body["messages"])):
+                        from .api_errors import make_error
+                        return make_error(409,"conversation_identity_required",
+                            "Previous history cannot be matched safely. Supply the exact verified history, or the original conversation_id with only the new input. No message was sent.",
+                            submitted=False,stage="conversation_history")
                     blocked=self.history.blocked(scope,body["messages"],match)
                     if blocked and (not key.startswith("conversation:") or not blocked[0] or key=="conversation:"+blocked[0]):
                         from .api_errors import make_error
@@ -1282,7 +1340,11 @@ class RestOwnedPool:
                         request["kestrel_history_match"] = match
                         self.history_matches += 1
                         import os
-                        if not completed_retry and os.getenv("KESTREL_CONTEXT_PRISM", "1") == "1":
+                        refresh=not completed_retry and self.history.context_refresh(scope,body["messages"],match)
+                        if refresh:
+                            request["kestrel_context_refresh"]=True
+                            audit_event("conversation_context_refreshed",conversation_id=match[0])
+                        if not completed_retry and not refresh and os.getenv("KESTREL_CONTEXT_PRISM", "1") == "1":
                             reference = self.history.catalog_reference(scope, body["messages"], match, body)
                             if reference:
                                 request["kestrel_tool_catalog_reference"] = reference
@@ -1313,8 +1375,6 @@ class RestOwnedPool:
                         # completed invalid turns are resolved after recording.
                         self.history.resolve_reservation(scope,body["messages"],retain=uncertain or bool(known_cid),
                             uncertain_cid=known_cid or uncertain_cid)
-                    if worker._successful_responses > before and key.startswith("conversation:"):
-                        self.history.forget(key.removeprefix("conversation:"))
                     if worker._successful_responses > before:
                         self.outer._successful_responses += worker._successful_responses - before
                         self.outer._last_successful_send_at = worker._last_successful_send_at
@@ -1346,8 +1406,23 @@ class RestOwnedPool:
                                         and record[0]==failed_cid.lower()):
                                     from .completed_turn_recovery import mark_recovery_eligible
                                     mark_recovery_eligible(response)
-                                # Reuse only an empty, idle, verified page.
-                                if await driver._js_strict(self.safe_preload_expression(),timeout=3) is not True:
+                                # A finished SSE can precede the editor becoming idle.
+                                # Keep the existing turn only after the same
+                                # document, route and socket settle naturally.
+                                target,socket=driver.target_id,driver._ws
+                                route=await driver._js_strict("location.href",timeout=3)
+                                doc=await driver._js_strict("performance.timeOrigin",timeout=3)
+                                if (not driver._is_url_at_conversation(route,failed_cid)
+                                        or type(doc) not in (int,float)):
+                                    raise RuntimeError("Failed turn document not verified")
+                                from .kestrel import bounded_int
+                                settled=await wait_completed_ui(driver,target=target,socket=socket,
+                                    cid=failed_cid,route=route,document=doc,
+                                    predicate=self.safe_preload_expression(),guard=self.guard,
+                                    purpose="retain_failed_turn",
+                                    timeout=bounded_int("KESTREL_COMPLETED_UI_SETTLE_SECONDS",10,1,30))
+                                if settled!="ready":
+                                    audit_event("context_failed_turn_retention_blocked",reason=settled)
                                     raise RuntimeError("Failed turn UI not idle")
                                 if not await self.pool.rebind(slot,key,"conversation:"+failed_cid.lower()):
                                     raise RuntimeError("Failed turn affinity conflict")
@@ -1373,23 +1448,44 @@ class RestOwnedPool:
                                 driver = self.browser.tabs[slot][0]
                                 valid = driver._is_url_at_conversation(
                                     await driver._js_strict("location.href", timeout=3), cid)
-                                if not valid or (key.startswith("conversation:") and target_key != key):
-                                    raise RuntimeError("Conversation affinity route mismatch")
-                                if not await self.pool.rebind(slot, key, target_key):
-                                    raise RuntimeError("Conversation affinity owner conflict")
                                 reply = response.pop("kestrel_history_reply", None)
+                                def fail_delivery(code,message,status):
+                                    from .api_errors import make_error
+                                    error=make_error(status,code,message,submitted=True,
+                                                     stage="conversation_history",conversation_id=cid)
+                                    if not response.prepared:return error
+                                    from .responses_adapter import stream_error
+                                    from .api_audit import error_fields
+                                    payload=json.loads(error.text)
+                                    response["bridge_pending_sse"]=(stream_error(payload["error"])
+                                        if response.get("bridge_responses_sse") else
+                                        ("data: "+json.dumps(payload,ensure_ascii=True)+"\n\n").encode())
+                                    response["send_failed"]=True
+                                    if (t:=active_trace.get()) is not None:
+                                        t["bridge_stream_error"]=error_fields(error)
+                                        t["bridge_delivery_state"]="buffered_error"
+                                    return response
+                                if not valid or (key.startswith("conversation:") and target_key != key):
+                                    if reply is not None:
+                                        response=fail_delivery("conversation_route_unverified",
+                                            "Conversation URL changed before terminal delivery; no automatic replay.",502)
+                                    raise RuntimeError("Conversation affinity route mismatch")
                                 if reply is not None:
-                                    self.tool_chats.update(cid.lower(),body["messages"],reply)
                                     if scope is not None:
                                         reference = request.get("kestrel_tool_catalog_reference") or {}
                                         catalog_unverified=bool((active_trace.get() or {}).get("bridge_catalog_input_unverified"))
                                         if catalog_unverified:
                                             audit_event("tool_catalog_refresh_required",reason="input_integrity")
-                                        self.history.remember(scope, body["messages"], reply, cid.lower(),
+                                        if not self.history.commit_turn(scope, body["messages"], reply, cid.lower(),
                                             body=None if catalog_unverified else body,
                                             catalog_reuses=0 if (active_trace.get() or {}).get("bridge_catalog_supplied")
-                                            else reference.get("reuse_count", 0))
-                                        self.history.resolve_reservation(scope,body["messages"])
+                                            else reference.get("reuse_count", 0)):
+                                            response=fail_delivery("conversation_state_unavailable",
+                                                "Conversation completed but its durable route could not be saved.",503)
+                                            raise RuntimeError("Conversation state commit failed")
+                                    self.tool_chats.update(cid.lower(),body["messages"],reply)
+                                if not await self.pool.rebind(slot, key, target_key):
+                                    raise RuntimeError("Conversation affinity owner conflict")
                                 if key != target_key:
                                     self.affinity_bindings += 1
                                 elif had_owner:

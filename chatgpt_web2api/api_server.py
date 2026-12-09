@@ -457,6 +457,7 @@ class APIServer:
         conversation_id = history_match[0] if history_match else body.get("conversation_id")
         if conversation_id is not None and (not isinstance(conversation_id,str) or not ID_RE.fullmatch(conversation_id)):
             return web.json_response({"error":{"message":"conversation_id must be a UUID, not a URL"}},status=400)
+        if conversation_id is not None:conversation_id=conversation_id.lower()
         if temporary and (conversation_id or project_id):
             return web.json_response({"error":{"message":"Shadow cannot continue a saved conversation or project"}},status=400)
         if "conversation_url" in body:
@@ -511,7 +512,13 @@ class APIServer:
                 previous_tool_calls = None
                 if history_match:
                     _, start = history_match
-                    prompt_body = {**body, "messages": messages[start:]}
+                    suffix=messages[start:]
+                    if request.get("kestrel_context_refresh"):
+                        from .conversation_affinity import ConversationHistory
+                        # Forward the new leading caller context, never the
+                        # historical turns or old tool outputs a second time.
+                        suffix=[*messages[:ConversationHistory.leading_context(messages)],*suffix]
+                    prompt_body = {**body, "messages": suffix}
                     if any(m["role"] == "tool" for m in messages[start:]):
                         normalized, _ = json_bridge.normalize_messages(messages[start - 1:start])
                         previous_tool_calls = normalized[0].get("tool_calls")
@@ -523,7 +530,7 @@ class APIServer:
                     full_text = json_bridge.prompt(prompt_body, model, continuation=bool(history_match),
                                                    previous_tool_calls=previous_tool_calls,
                                                    tool_catalog_reference=request.get("kestrel_tool_catalog_reference"),
-                                                   literal=literal)
+                                                   literal=literal,context_refresh=bool(request.get("kestrel_context_refresh")))
                 json_bridge.check_prompt_budget(full_text,literal=literal)
             except json_bridge.PromptTooLarge as exc:
                 return self._error_response(exc)
@@ -802,6 +809,7 @@ class APIServer:
         attempt={"kind":kind or ("repair" if repair else "initial"),"outcome":"incomplete","submission_state":"not_submitted"}
         started=time.monotonic()
         if trace is not None:
+            trace.pop("bridge_empty_terminal_recovered",None)
             trace.setdefault("bridge_attempts",[]).append(attempt)
             trace["_bridge_active_attempt"]=attempt
         audit_event("model_attempt_started",kind=attempt["kind"],input_chars=len(text))
@@ -858,55 +866,82 @@ class APIServer:
         if not terminal:raise RuntimeError("Response ended without verified completion")
         return "" if oversized else "".join(chunks)
 
-    async def _bridge_repair(self,identity,model,timeout,response,*,live_callback=None,body=None,payload=None,kind="repair",progress_callback=None):
-        """One new format-only turn, only after verified completion and same owned chat."""
+    async def _bridge_repair(self,identity,model,timeout,response,*,live_callback=None,body=None,payload=None,kind="repair",progress_callback=None,plain_warning=None):
+        """One guarded follow-up send; the caller owns the bounded retry budget."""
         from .json_bridge import BridgeError,REPAIR,encode_prompt,check_prompt_budget,repair_prompt
         from .model_modes import ID_RE
-        from .rest_owned_pool import OwnedDriverBrowser
+        from .rest_owned_pool import OwnedDriverBrowser,wait_completed_ui
+        from .kestrel import bounded_int
         from urllib.parse import urlparse,parse_qs
         d=self._driver
         target,socket,initial_document=identity
+        trace=active_trace.get()
+        def reject(reason,message,*,identity_unverified=False):
+            if trace is not None:
+                trace["bridge_repair_guard_reason"]=reason
+                if identity_unverified:
+                    trace["bridge_repair_identity_unverified"]=True
+            audit_event("repair_guard_rejected",kind=kind,reason=reason)
+            raise BridgeError(message)
         if (not self._foreground_gate or not target or not d.has_owned_target or
-                d.target_id!=target or d._ws is not socket):
-            raise BridgeError("Repair refused: owned identity unavailable")
+                d.target_id!=target or d._ws is not socket or not d.is_connected):
+            reject("owned_identity_unavailable","Repair refused: owned identity unavailable",identity_unverified=True)
         # No navigation, no replay, no repair when the account guard blocks.
         await self._check_circuit_or_recover()
         cid=d._current_conv_id
         async def route():
             value=await d._js_strict("location.href",timeout=3)
-            if not isinstance(value,str):raise BridgeError("Repair route unavailable")
+            if not isinstance(value,str):
+                reject("route_unavailable","Repair route unavailable",identity_unverified=True)
             if self._using_temporary:
                 u=urlparse(value)
                 if u.scheme!="https" or u.netloc!="chatgpt.com" or u.path!="/" or parse_qs(u.query).get("temporary-chat")!=["true"]:
-                    raise BridgeError("Temporary repair route not verified")
+                    reject("temporary_route_unverified","Temporary repair route not verified",identity_unverified=True)
             elif not isinstance(cid,str) or not ID_RE.fullmatch(cid) or not d._is_url_at_conversation(value,cid):
-                raise BridgeError("Repair conversation not verified")
+                reject("conversation_route_unverified","Repair conversation not verified",identity_unverified=True)
             return value
         before=await route()
         doc=await d._js_strict("performance.timeOrigin",timeout=3)
-        if type(doc) not in (int,float):raise BridgeError("Repair document unavailable")
+        if type(doc) not in (int,float):
+            reject("document_unavailable","Repair document unavailable",identity_unverified=True)
         if self._using_temporary and doc!=initial_document:
-            raise BridgeError("Temporary repair document changed")
+            reject("temporary_document_changed","Temporary repair document changed",identity_unverified=True)
+        # Wait before acquiring the send lease: the lease itself requires an
+        # editable composer, and SSE DONE may precede the UI's idle state.
+        settle_seconds=bounded_int("KESTREL_COMPLETED_UI_SETTLE_SECONDS",10,1,30)
+        async def settle(purpose,timeout):
+            outcome=await wait_completed_ui(d,target=target,socket=socket,cid=cid,
+                route=before,document=doc,predicate=OwnedDriverBrowser.recycle_safe_expression(),
+                guard=self._foreground_gate.guard,purpose=purpose,timeout=timeout)
+            if outcome!="ready":
+                reject(outcome,"Repair composer or identity is not safely ready",
+                       identity_unverified=outcome=="identity_changed")
+        await settle("repair_prelease",settle_seconds)
         async with self._foreground_gate.scope(d) as lease:
             await lease.verify()
             if d.target_id!=target or d._ws is not socket or await route()!=before or await d._js_strict("performance.timeOrigin",timeout=3)!=doc:
-                raise BridgeError("Repair identity changed")
-            if await d._js_strict(OwnedDriverBrowser.recycle_safe_expression(),timeout=3) is not True:
-                raise BridgeError("Repair composer is not safely empty")
+                reject("identity_changed","Repair identity changed",identity_unverified=True)
+            # Recheck after lease acquisition; no draft mutation or relaxed
+            # identity rule is permitted just because the previous reply ended.
+            await settle("repair_under_lease",min(3,settle_seconds))
             await lease.verify()
-            trace=active_trace.get()
             if trace is not None:
                 if kind=="repair":trace["bridge_repair_attempted"]=True
                 else:trace["bridge_catalog_followup_attempted"]=True
             audit_event("bridge_followup_started",kind=kind)
             logger.info("JSON bridge internal follow-up started kind=%s",kind)
             from .literal_composer import enabled as literal_enabled
-            literal=literal_enabled()
-            repair_text=encode_prompt(payload if payload is not None else repair_prompt(body) if body is not None else REPAIR,literal=literal)
+            literal=literal_enabled() if plain_warning is None else False
+            repair_text=(plain_warning if plain_warning is not None else
+                encode_prompt(payload if payload is not None else repair_prompt(body) if body is not None else REPAIR,literal=literal))
             check_prompt_budget(repair_text,literal=literal)
-            return await self._bridge_collect(repair_text,model,timeout,response,repair=kind=="repair",
-                                             kind=kind,live_callback=live_callback,literal=literal,
-                                             progress_callback=progress_callback)
+            if trace is not None and plain_warning is not None:trace["bridge_plain_warning"]=True
+            try:
+                return await self._bridge_collect(repair_text,model,timeout,response,repair=kind=="repair",
+                                                 kind=kind,live_callback=live_callback,literal=literal,
+                                                 progress_callback=progress_callback)
+            finally:
+                if trace is not None:trace.pop("bridge_plain_warning",None)
 
     async def _bridge_response(self,request,model,text,timeout,body):
         from .json_bridge import (BridgeError, ignored, reply_shape, reply_diagnostics,
@@ -1029,6 +1064,8 @@ class APIServer:
                 trace["bridge_live_content_frames"] = projector.frames
         raw = initial_reply = None
         trace = active_trace.get()
+        if trace is not None:
+            trace["bridge_empty_terminal_allowed"]=not plain_text
         shape = (trace or {}).get("request_shape", {})
         catalog_reference = request.get("kestrel_tool_catalog_reference") or {}
         from .bridge_middleware import BridgeTurnManager
@@ -1058,6 +1095,12 @@ class APIServer:
                                            literal=literal_enabled(),progress_callback=progress_callback)
             initial_reply = raw
             trace=active_trace.get()
+            if trace is not None and trace.get("bridge_empty_terminal_recovered"):
+                # Recovery itself is read-only. If the recovered candidate
+                # fails validation, fail closed instead of sending a repair
+                # or a catalog follow-up for an older public node.
+                if middleware.followup_kind is None:middleware.claim("repair")
+                audit_event("empty_terminal_followup_disabled")
             shape=reply_shape(raw)
             if trace is not None:trace["bridge_initial_reply_shape"]=shape
             audit_event("reply_shape",attempt="initial",**reply_diagnostics(raw))
@@ -1118,6 +1161,11 @@ class APIServer:
                     if trace is not None:trace["bridge_failure_reason"]=exc.reason
                     audit_event("bridge_followup_exhausted",kind=middleware.followup_kind,reason=exc.reason)
                     raise
+                from .json_bridge import warning_retry_limit,format_warning
+                # Only format failures without irreversible output qualify for
+                # the plain warning sequence. Semantic and prefix repairs keep
+                # the original single guarded follow-up.
+                warning_limit=warning_retry_limit() if exc.reason=="invalid_json" and not emitted_prefix else 0
                 try:
                     raw = None
                     live_repair = (projector is not None and not projector.emitted
@@ -1136,16 +1184,46 @@ class APIServer:
                         repair_payload=middleware.repair_reply_preserving_emitted_prefix(exc.reason,emitted_prefix)
                     else:
                         repair_payload=middleware.repair(exc.reason)
-                    await send_progress("repairing")
-                    raw=await self._bridge_repair(identity,model,timeout,response,body=body,
-                                                  payload=repair_payload,
-                                                  live_callback=live_content if live_repair else None,
-                                                  progress_callback=progress_callback)
-                    await send_progress("validating")
-                    shape=reply_shape(raw)
-                    if trace is not None:trace["bridge_repair_reply_shape"]=shape
-                    audit_event("reply_shape",attempt="repair",**reply_diagnostics(raw))
-                    message,finish=guarded_parse_reply(raw,body,attempt="repair",emitted=projector.emitted if projector else "")
+                    # Warnings are local to this incoming API request. No
+                    # catalog follow-up, tool execution, or second send after
+                    # a transport/identity error is permitted.
+                    warning_cid=d._current_conv_id
+                    for warning_no in range(1,(warning_limit or 1)+1):
+                        if warning_limit:
+                            if d._current_conv_id!=warning_cid:
+                                from .network_reply import NetworkReplyError
+                                raise NetworkReplyError("conversation_identity_unverified",conversation_id=warning_cid)
+                            audit_event("json_format_warning",warning=warning_no,maximum=warning_limit,phase="pre_send")
+                            # Each warning answer is independently projected.
+                            # Only restart if no client text has been emitted.
+                            if warning_no>1 and projector is not None:
+                                projector=ContentStream(plain=False)
+                        await send_progress("repairing")
+                        raw=await self._bridge_repair(identity,model,timeout,response,body=body,
+                                                      payload=repair_payload,
+                                                      plain_warning=format_warning(warning_no) if warning_limit else None,
+                                                      live_callback=live_content if live_repair else None,
+                                                      progress_callback=progress_callback)
+                        if warning_limit:
+                            if trace is not None:trace["bridge_json_warning_count"]=warning_no
+                            audit_event("json_format_warning_completed",warning=warning_no,maximum=warning_limit)
+                        if warning_limit and d._current_conv_id!=warning_cid:
+                            from .network_reply import NetworkReplyError
+                            raise NetworkReplyError("conversation_identity_unverified",conversation_id=warning_cid)
+                        await send_progress("validating")
+                        shape=reply_shape(raw)
+                        if trace is not None:trace["bridge_repair_reply_shape"]=shape
+                        audit_event("reply_shape",attempt="repair",**reply_diagnostics(raw))
+                        try:
+                            message,finish=guarded_parse_reply(raw,body,attempt="repair",emitted=projector.emitted if projector else "")
+                        except BridgeError as warning_error:
+                            if (warning_limit and warning_no<warning_limit and warning_error.reason=="invalid_json"
+                                    and not (projector and projector.emitted)
+                                    and not (trace and trace.get("bridge_empty_terminal_recovered"))):
+                                audit_event("json_format_warning_rejected",warning=warning_no,reason=warning_error.reason)
+                                continue
+                            raise
+                        break
                     if prefix_repair:
                         # Strict parse success alone does not establish
                         # compatibility with the irrevocable client prefix.
@@ -1219,9 +1297,33 @@ class APIServer:
                             post_tool_result=post_tool_turn(body["messages"]))
             await send_progress("validated")
             conv_id=public_conversation_id(model,d._current_conv_id)
-            extra={"conversation_id":conv_id} if conv_id is not None else {}
+            extra={}
+            if not self._using_temporary:
+                from .network_reply import NetworkReplyError
+                from urllib.parse import urlparse
+                expected=(request.get("kestrel_history_match") or (body.get("conversation_id"),))[0]
+                if not conv_id or (expected and conv_id.lower()!=expected.lower()):
+                    if trace is not None and conv_id:trace["bridge_uncertain_conversation_id"]=conv_id
+                    raise NetworkReplyError("conversation_identity_unverified",conversation_id=conv_id)
+                # The API identity is the real browser route, not the
+                # completion ID, a tab identifier, or a guessed UUID.
+                # A freshly saved chat may update the URL just after DONE.
+                route=None
+                for index in range(5):
+                    if d.target_id!=identity[0] or d._ws is not identity[1]:break
+                    route=await d._js_strict("location.href",timeout=3)
+                    if isinstance(route,str) and d._is_url_at_conversation(route,conv_id):break
+                    route=None
+                    if index<4:await asyncio.sleep(.2)
+                if (not route or d.target_id!=identity[0] or d._ws is not identity[1]):
+                    if trace is not None:trace["bridge_uncertain_conversation_id"]=conv_id
+                    raise NetworkReplyError("conversation_route_unverified",conversation_id=conv_id)
+                u=urlparse(route)
+                extra={"conversation_id":conv_id,"conversation_url":u.scheme+"://"+u.netloc+u.path.rstrip("/")}
+                audit_event("conversation_identity_verified",conversation_id=conv_id)
             if responses_api:
                 result = responses_adapter.result(cid, created, model, message, body)
+                result.update(extra)
                 if response is None:
                     response = web.json_response(result, headers=headers)
                 else:
@@ -1275,6 +1377,7 @@ class APIServer:
             trace=active_trace.get()
             attempts=(trace or {}).get("bridge_attempts",[])
             if (isinstance(exc,BridgeError) and attempts
+                and not (trace or {}).get("bridge_repair_identity_unverified")
                 and all(a.get("outcome")=="complete" for a in attempts)):
                 failed_cid=public_conversation_id(model,d._current_conv_id)
                 if failed_cid is not None:

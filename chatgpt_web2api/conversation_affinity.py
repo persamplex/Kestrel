@@ -43,6 +43,7 @@ class ConversationHistory:
         self.clock = clock
         self.secret = secrets.token_bytes(32)
         self.entries = OrderedDict()
+        self.route_entries = OrderedDict()
         self.catalogs = {}
         # A completed browser turn with an undecodable API response still
         # advanced that conversation. Keep a separate exact input-prefix
@@ -101,6 +102,15 @@ class ConversationHistory:
                 if expires>now:
                     reservations[bytes.fromhex(key)]=(cid,expires,rid if isinstance(rid,str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}",rid) else None,
                                                       bytes.fromhex(base) if base else None)
+            routes=OrderedDict()
+            for row in data.get("route_entries",[])[-self.capacity:]:
+                key,cid,expires,base=row
+                if (not isinstance(key,str) or not HEX_RE.fullmatch(key) or not cid_ok(cid)
+                        or not isinstance(base,str) or not HEX_RE.fullmatch(base)):
+                    raise ValueError("Invalid route fingerprint")
+                expires=expiry(expires)
+                if expires>now:routes[bytes.fromhex(key)]=(cid,expires,bytes.fromhex(base))
+            self.route_entries=routes
             self.secret=bytes.fromhex(secret)
             self.entries,self.catalogs,self.failed_turns,self.reservations=entries,catalogs,failed,reservations
             logger.info("CONTEXT_STATE_RESTORED histories=%s failed_turns=%s uncertain_turns=%s",len(entries),len(failed),len(reservations))
@@ -117,6 +127,8 @@ class ConversationHistory:
         data={"secret":self.secret.hex(),
               "entries":[[k.hex(),cid,absolute(exp),self.catalogs.get(k)]
                          for k,(cid,exp) in self.entries.items() if exp>now],
+              "route_entries":[[k.hex(),cid,absolute(exp),base.hex()]
+                               for k,(cid,exp,base) in self.route_entries.items() if exp>now],
               "failed_turns":[[k.hex(),cid,absolute(exp),rid]
                          for k,(cid,exp,rid) in self.failed_turns.items() if exp>now],
               "reservations":[[k.hex(),cid,absolute(exp),rid,base.hex() if base else None]
@@ -138,8 +150,11 @@ class ConversationHistory:
         # user suffix or by matching its old completed prefix.
         if match:
             base=self.key(scope,messages[:match[1]])
+            route=self.route_record(scope,messages,match[1])
+            bases={base}
+            if route and route[0]==match[0]:bases.add(route[2])
             for r in self.reservations.values():
-                if r[3]==base:return r
+                if r[3] in bases:return r
         for end in range(len(messages)-1,max(0,len(messages)-17),-1):
             if messages[end].get("role")!="user":break
             r=self.reservations.get(self.key(scope,messages[:end]))
@@ -154,6 +169,8 @@ class ConversationHistory:
         if len(self.reservations)>=self.capacity:return False
         key=self.key(scope,messages)
         base=self.key(scope,messages[:match[1]]) if match else None
+        route=self.route_record(scope,messages,match[1]) if match else None
+        if route and route[0]==match[0]:base=route[2]
         self.reservations[key]=(cid,now+self.lifetime,rid,base)
         if self.persist():return True
         self.reservations.pop(key,None)
@@ -184,6 +201,45 @@ class ConversationHistory:
                              sort_keys=True, separators=(",", ":"), allow_nan=False)
         return hmac.digest(self.secret, payload.encode(), hashlib.sha256)
 
+    @staticmethod
+    def leading_context(messages):
+        i=0
+        while i<len(messages) and messages[i].get("role") in ("system","developer"):i+=1
+        return i
+
+    def route_key(self,scope,messages):
+        # The alternate key cannot collide with the exact key. Only leading
+        # system/developer entries may differ; all actual turns and IDs match.
+        return self.key((scope,"route-v1"),messages[self.leading_context(messages):])
+
+    def route_record(self,scope,messages,end):
+        r=self.route_entries.get(self.route_key(scope,messages[:end]))
+        if not r or r[1]<=self.clock():return None
+        return r
+
+    def context_refresh(self,scope,messages,match):
+        if not match:return False
+        exact=self.entries.get(self.key(scope,messages[:match[1]]))
+        if exact and exact[0]==match[0] and exact[1]>self.clock():return False
+        record=self.route_record(scope,messages,match[1])
+        return bool(record and record[0]==match[0])
+
+    def unresolved_continuation(self,scope,messages):
+        # Legacy ledgers cannot reconstruct alternate fingerprints from HMACs.
+        # Fail closed for a caller echoing one of our opaque tool-call IDs
+        # when exact history cannot be proved; do not infer a new route.
+        end=len(messages)
+        while end and messages[end-1].get("role") in ("user","tool","function"):end-=1
+        if not 0<end<len(messages):return False
+        if self.route_record(scope,messages,end):return True
+        for m in messages[:end]:
+            if m.get("role")!="assistant":continue
+            if any(isinstance(c,dict) and isinstance(c.get("id"),str)
+                   and re.fullmatch(r"call_[0-9a-f]{24}",c["id"])
+                   for c in m.get("tool_calls") or []):
+                return True
+        return False
+
     def failed_turn(self,scope,messages):
         if not self.failed_turns:return None
         record=self.failed_turns.get(self.key(scope,messages))
@@ -202,7 +258,7 @@ class ConversationHistory:
         return max(0,record[1]-self.lifetime+COMPLETED_TURN_RETRY_SECONDS-self.clock())
 
     def remember_failed_turn(self,scope,messages,cid,request_id):
-        self.forget(cid)
+        self.forget(cid,preserve_routes=True)
         key=self.key(scope,messages)
         old=self.failed_turns.get(key)
         now=self.clock()
@@ -240,10 +296,17 @@ class ConversationHistory:
             return None
         key = self.key(scope, messages[:end])
         cid, expires = self.entries.get(key, (None, 0))
-        return (cid, end) if cid and expires > self.clock() else None
+        if expires>self.clock():return (cid,end) if cid else None
+        record=self.route_record(scope,messages,end)
+        # An alternative leading-context match is valid only if the
+        # authoritative exact record still exists and agrees.
+        if record and record[0]:
+            saved=self.entries.get(record[2])
+            if saved and saved[0]==record[0] and saved[1]>self.clock():return record[0],end
+        return None
 
     def catalog_reference(self, scope, messages, match, body):
-        if not match or self.match(scope, messages) != match:
+        if not match or self.match(scope, messages) != match or self.context_refresh(scope,messages,match):
             return None
         key = self.key(scope, messages[:match[1]])
         saved = self.catalogs.get(key)
@@ -266,7 +329,7 @@ class ConversationHistory:
             reference["refresh_deferred_for_tool_result"]=True
         return reference
 
-    def forget(self, cid):
+    def forget(self, cid, *, persist=True, preserve_routes=False):
         changed=False
         for key in [key for key,record in self.failed_turns.items() if record[0]==cid]:
             del self.failed_turns[key]
@@ -275,9 +338,12 @@ class ConversationHistory:
             del self.entries[key]
             self.catalogs.pop(key, None)
             changed=True
-        if changed:self.persist()
+        if not preserve_routes:
+            for key in [key for key,record in self.route_entries.items() if record[0]==cid]:
+                del self.route_entries[key];changed=True
+        if changed and persist:self.persist()
 
-    def remember(self, scope, messages, reply, cid, *, body=None, catalog_reuses=0):
+    def remember(self, scope, messages, reply, cid, *, body=None, catalog_reuses=0, persist=True):
         key = self.key(scope, [*messages, reply])
         previous, expires = self.entries.get(key, (cid, 0))
         now = self.clock()
@@ -290,10 +356,31 @@ class ConversationHistory:
             if digest:
                 self.catalogs[key] = (digest, catalog_reuses, instruction_signature(body))
         self.entries.move_to_end(key)
+        route_key=self.route_key(scope,[*messages,reply])
+        prior=self.route_entries.get(route_key)
+        route_cid=(cid if not prior or prior[1]<=now or prior[0]==cid else None)
+        self.route_entries[route_key]=(route_cid if self.entries[key][0] else None,now+self.lifetime,key)
+        self.route_entries.move_to_end(route_key)
+        while len(self.route_entries)>self.capacity:self.route_entries.popitem(last=False)
         while len(self.entries) > self.capacity:
             old_key, _ = self.entries.popitem(last=False)
             self.catalogs.pop(old_key, None)
-        self.persist()
+        return self.persist() if persist else True
+
+    def commit_turn(self,scope,messages,reply,cid,*,body=None,catalog_reuses=0):
+        """One atomic save of the latest verified route, reply and reservation."""
+        old=(self.entries.copy(),self.catalogs.copy(),self.failed_turns.copy(),
+             self.reservations.copy(),self.route_entries.copy())
+        try:
+            self.forget(cid,persist=False,preserve_routes=True)
+            self.remember(scope,messages,reply,cid,body=body,
+                          catalog_reuses=catalog_reuses,persist=False)
+            self.reservations.pop(self.key(scope,messages),None)
+            if self.persist():return True
+        except Exception:
+            logger.warning("CONTEXT_TURN_COMMIT_FAILED")
+        self.entries,self.catalogs,self.failed_turns,self.reservations,self.route_entries=old
+        return False
 
 
 class PendingToolChats:

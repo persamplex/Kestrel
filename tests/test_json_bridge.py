@@ -395,7 +395,7 @@ class ProtocolTests(unittest.TestCase):
 class BridgeHTTPTests(fixture.OwnedPoolTests):
     async def asyncSetUp(self):
         await super().asyncSetUp()
-        env=patch.dict(os.environ,{"KESTREL_JSON_BRIDGE":"1"})
+        env=patch.dict(os.environ,{"KESTREL_JSON_BRIDGE":"1","KESTREL_JSON_WARNING_RETRIES":"0"})
         env.start();self.addCleanup(env.stop)
         self.responses=[];self.sent=[]
         original=fixture.FixtureDriver._js_strict
@@ -410,7 +410,7 @@ class BridgeHTTPTests(fixture.OwnedPoolTests):
             if d._current_conv_id is None:d._current_conv_id=str(uuid.uuid4())
             from chatgpt_web2api.kestrel import mark
             mark("send_attempt")
-            self.sent.append((d.target_id,d._current_conv_id,json.loads(text)))
+            self.sent.append((d.target_id,d._current_conv_id,json.loads(text) if text.startswith("{") else text))
             v=self.responses.pop(0)
             if isinstance(v,Exception):raise v
             mark("submitted")

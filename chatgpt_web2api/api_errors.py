@@ -72,6 +72,8 @@ def classify(exc):
         if "sent" in helper: extra["helper_sent"]=helper["sent"]
         if reason=="send_helper_unavailable_or_busy" or "helper_not_ready" in reason or (helper.get("helper_code")=="BUSY" and "send_helper_" in reason):
             return 503,"send_helper_unavailable","sendMessage helper or editable composer is unavailable or busy.",extra
+        if reason in ("conversation_identity_unverified","conversation_route_unverified"):
+            return 502,reason,"The completed browser reply could not be tied to the requested conversation URL. No automatic replay.",extra
         if reason=="network_listener_unavailable":
             return 503,"network_listener_unavailable","Browser network listener could not be armed.",extra
         if "transport_error" in reason or reason=="browser_disconnected":
@@ -133,6 +135,8 @@ def classify(exc):
         return 503,"owned_tab_required","Owned browser tab identity is unavailable or changed.",{}
     if isinstance(exc,BridgeError):
         extra={"reason":exc.reason}
+        if exc.reason=="repair_guard" and trace.get("bridge_repair_guard_reason"):
+            extra["repair_guard_reason"]=trace["bridge_repair_guard_reason"]
         cid=trace.get("bridge_failed_conversation_id")
         if isinstance(cid,str):
             extra.update(conversation_id=cid,response_completed=True)
